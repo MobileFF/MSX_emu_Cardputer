@@ -1,0 +1,16 @@
+# Local tooling config, not needed by (and not meaningful to) other clones.
+.claude/
+
+# Build artifacts (MicroPython/ESP-IDF build directories, if ever built
+# inside this tree instead of the separate local checkout).
+build/
+build-*/
+__pycache__/
+*.pyc
+
+# MSX BIOS ROM / cartridge ROM files are copyrighted and never bundled —
+# see README.md's license section. This project loads them from a
+# microSD card at runtime, not from this repo, but ignore common ROM
+# extensions defensively in case a local test ROM ever ends up here.
+*.rom
+*.ROM

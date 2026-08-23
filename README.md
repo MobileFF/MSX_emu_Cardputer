@@ -1,0 +1,111 @@
+# MSX1 エミュレータ for M5Stack Cardputer
+
+M5Stack Cardputer(ESP32-S3)で動作する MSX1 エミュレータです。
+
+[MSX_emu_pico2](https://github.com/MobileFF/MSXemu_pico2)(Raspberry Pi Pico 2版)の
+エミュレーションコアを移植し、Cardputerの240×135 LCD・内蔵物理キーボード・
+microSD・内蔵スピーカーに対応させたものです。
+
+## 概要
+
+Z80 CPU・TMS9918A VDP・AY-3-8910 PSGを搭載した MSX1 をエミュレートします。
+高速なC言語によるエミュレーションコアと、周辺機器処理のための柔軟な
+MicroPython ロジックを組み合わせています。電源投入からBASIC起動・カートリッジ
+実行・キーボード入力まで、PC接続無しに単体で自律動作します。
+
+## 主な特徴
+
+- **高性能エミュレーションコア**: Z80 CPU([superzazu/z80](https://github.com/superzazu/z80))・
+  TMS9918A VDP([vrEmuTms9918](https://github.com/visrealm/vrEmuTms9918))・
+  AY-3-8910 PSG([emu2149](https://github.com/digital-sound-antiques/emu2149))を
+  いずれもC言語で実装。
+- **フルスケールダウン表示**: MSXネイティブ 256×192 を Cardputer の 240×135 LCDへ
+  ニアレストネイバー縮小。PSRAM非搭載のCardputerでも収まるよう、フレームバッファは
+  4bppパレットインデックス形式(24KB)。
+- **内蔵物理キーボード対応**: USBキーボード不要、Cardputer内蔵の74HC138マトリクス
+  キーボードを直接スキャン。
+- **カートリッジ対応**: PLAIN / ASCII-8 / ASCII-16 / KONAMIマッパーに対応(自動判定)。
+  128KB超のバンク切替カートリッジ(メガロム)にも対応(3バッファLRU方式の
+  ページキャッシュ、SDから内蔵フラッシュへの自動ステージング込み)。
+- **ストレージ**: SDカードからのBIOS/カートリッジROM読み込み、ステートセーブ/
+  ロード(RAM・VRAM込み)をサポート。
+- **起動時ROM選択UI**: `config.txt`にカートリッジ指定が無い場合、SDカード上の
+  ROM一覧から選択して起動できます。
+- **キーマップのカスタマイズ**: `/sd/msx/keymap.txt`でゲーム用に物理キー配置を
+  自由に変更可能。実機上で直接キー割り当てを行う対話的な設定画面も搭載。
+- **オーディオ**: 内蔵I2Sスピーカーで PSG のBGM/効果音を再生。`OPT`+`M`で
+  ミュート切り替え可能。
+
+## 制限事項
+
+- **MSX1のみに対応**しています。MSX2/2+/turboRのエミュレーションはできません。
+- **カートリッジROMは同時に1スロットのみ**利用可能です。
+- **ゲーム実行中のカートリッジ交換メニューはありません**。起動時のROM選択の
+  みに対応しており、別のゲームで遊ぶには再起動が必要です。
+- **M5Stack Cardputer(無印、74HC138マトリクスキーボードモデル)専用**です。
+  Cardputer ADV(TCA8418キーボード)には対応していません。
+- **メガロム(バンク切替対応の大容量カートリッジ)は、通常のカートリッジより
+  動作が遅くなります**(実測: 通常カートリッジ約53〜55fps、メガロム約31〜33fps)。
+  このボードはPSRAMを搭載しておらず、ヒープ制約上4バンク分のページキャッシュを
+  同時には保持できないため、3バッファのLRU方式でバンクを共有しています。詳細は
+  [doc/development_log.md](doc/development_log.md)を参照してください。
+- **ジョイスティック等の外部入力デバイスには対応していません**。物理キーボード
+  のみでの操作となります。
+
+## クイックスタート
+
+1. **ハードウェア**: M5Stack Cardputer実機、microSDカードを用意します。
+2. **ビルド**: カスタム MicroPython ファームウェアをビルドします。詳細は
+   [Build Guide](doc/build_guide.md) を参照してください。
+3. **書き込み**: ビルドしたファームウェアを BOOTモード経由で Cardputer に
+   書き込みます。
+4. **セットアップ**: `mp/` ディレクトリの Python ファイルを `mpremote` で
+   転送し、MSX BIOS ROM と任意のカートリッジROMを SD カードの `/sd/msx/` に
+   配置します。詳細は [Usage Guide](doc/usage_guide.md) を参照してください。
+5. **実行**: `mpremote connect <port> run main_cardputer.py` で起動、または
+   ボード上に配置してあれば電源投入で自動起動します。
+
+## ドキュメント・インデックス
+
+- [Build Guide](doc/build_guide.md) - ビルド環境の構築とファームウェアのコンパイル方法
+- [Usage Guide](doc/usage_guide.md) - SDカードの準備、キー操作、キーマップカスタマイズ
+- [Cardputer実機の罠](doc/cardputer_gotchas.md) - 実機デバッグで判明したハードウェア/
+  ビルド上の注意点(必読)
+- [開発ログ](doc/development_log.md) - 移植過程の実機検証記録・設計判断の根拠
+
+## プロジェクト構造
+
+```text
+msx_emu_cardputer/
+├── src/msx/                     # C言語ソース(Z80/VDP/PSGコア & MicroPythonラッパー)
+├── src/msx_display.c, modmsx_display.c  # 表示blit用Cモジュール(msxdisp)
+├── mp/                          # MicroPython コード(起動フロー・メニュー・キーマップ)
+├── doc/                         # ドキュメント
+├── esp32_board_backup/          # MicroPython ESP32ポート用ボード定義のバックアップ
+└── README.md                    # 本ファイル
+```
+
+## ライセンス
+
+MITライセンス([LICENSE](LICENSE))。同梱の `src/msx/z80/`・`src/msx/tms9918/`・
+`src/msx/emu2149/` はそれぞれのディレクトリ内LICENSEファイル(z80・emu2149)
+またはソースファイル冒頭のライセンス表記(tms9918)に記載の各ライセンス
+(いずれもMIT)に従います。
+
+MSX BIOS ROM等の著作権保護されたファイルは本リポジトリに含まれていません。
+各自でご用意ください。
+
+## 謝辞
+
+- エミュレーションコアの実装には、以下の優れたオープンソースライブラリを
+  利用させていただいています。ありがとうございます。
+  - [superzazu/z80](https://github.com/superzazu/z80) — Z80 CPUコア (MIT License)
+  - [visrealm/vrEmuTms9918](https://github.com/visrealm/vrEmuTms9918) — TMS9918A VDPコア (MIT License)
+  - [digital-sound-antiques/emu2149](https://github.com/digital-sound-antiques/emu2149) — AY-3-8910 PSGコア (MIT License)
+- 本プロジェクトは、同著者による [MSX_emu_pico2](https://github.com/MobileFF/MSXemu_pico2)
+  (Raspberry Pi Pico 2版)のエミュレーションコアを移植・発展させたものです。
+- MSXに関する情報を発信されているすべての皆様に感謝いたします。
+- ソースコードの作成には主に以下のAIエージェントツールを利用しています。
+  - Claude Code
+
+以上

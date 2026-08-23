@@ -1,0 +1,13 @@
+ファームウェアハング(電源投入=POR時)の根本原因
+
+症状: スライド電源スイッチによる真のコールドパワーオンでは、USBコンソール・LCDバックライトが一切立ち上がらない。一方、esptool/mpremoteのRTSソフトリセットやBOOTSEL(ダウンロード)モードは正常に動作していた — コールドPOR経路特有の症状。
+
+JTAG(openocd+gdb)による切り分け: あらゆるリセット種別(真のPOR、RTS/ソフトリセット、フルチップ消去→再書き込み後、coredumpフラグ除去後、flash周波数/モード変更後、1行だけのmain.pyでも再現)で、CPUが0x40034000〜0x40048000番地のROMコード内で完全に停止していることを確認。この範囲はesp32s3.rom.ldの最後の名前付きシンボル(rom_rx_gain_force)より先にあり、RF/PHYキャリブレーション用の無名ROMブロブに一致 — 汎用ROM APIではない。
+
+フラッシュ破損(フルerase+再書き込みで再現するため除外)、電源/ケーブル不良(同一機体・同一ケーブルで動作確認済みのArduinoアプリは正常起動したため除外)も切り分け済み。
+
+原因1・対処(sdkconfig.no_bt): ボード設定にboards/sdkconfig.ble(Bluetooth有効、NimBLE)が含まれていた。停止先ROM番地がRF/PHYキャリブレーションらしいことから、Bluetoothの無線初期化が原因と推定し、CONFIG_BT_ENABLED=n等で完全無効化(MicroPython側のMICROPY_PY_BLUETOOTHもデフォルトが1のためmpconfigboard.hで明示的に0へ上書きが必要だった)。
+
+原因2・対処(sdkconfig.skip_validate_poweron): BT無効化後も、コールドPORのみで再現する別のブート失敗があった。ブートローダーは真のPOR時のみ約1.9MBのアプリイメージ全体をSHA256で読み込み検証する(RTS/ソフトリセットやディープスリープ復帰ではスキップされる)。この機体では、コールド起動直後・フラッシュチップ自身の電源/発振器が安定する前に80MHzでの大きな連続読み込みを行うのがギリギリだったと推定し、CONFIG_BOOTLOADER_SKIP_VALIDATE_ON_POWER_ON=yでこの検証をスキップするようにした。
+
+両方とも現在のビルド設定(mpconfigboard.cmakeのSDKCONFIG_DEFAULTS)に含まれ、有効になっています。

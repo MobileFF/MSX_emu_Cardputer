@@ -1,0 +1,18 @@
+# Fixes a cold-power-on-only boot hang found on this exact board/chip
+# combination (M5STACK_CARDPUTER, ESP32-S3FN8) — see
+# msx_emu_cardputer/memo/hangup_cause_memo.txt for the full JTAG-verified
+# root-cause writeup from a sibling project's investigation.
+#
+# On a true cold power-on (NOT an RTS/soft reset, NOT a deep-sleep wake),
+# the second-stage bootloader SHA256-validates the entire ~1.9MB app image
+# in one continuous 80MHz flash read before jumping to it. On this board,
+# that large read happens right after cold power-up, before the flash
+# chip's own power rail / oscillator has fully stabilized — marginal
+# enough to hang the chip dead in ROM PHY/RF calibration code
+# (0x40034000-0x40048000) with no panic, no coredump, and no console
+# output at all. RTS-triggered resets and BOOTSEL/download mode are
+# unaffected (this validation step is skipped on those reset reasons),
+# which is why esptool/mpremote reconnects after a soft reset can look
+# fine while a real cold power cycle (unplug/replug, or the physical power
+# switch) hangs every time.
+CONFIG_BOOTLOADER_SKIP_VALIDATE_ON_POWER_ON=y

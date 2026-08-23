@@ -1,0 +1,10 @@
+# Disable Bluetooth/BLE entirely. MSX emulation has no use for it, and the
+# sibling PB-1000_emu_cardputer project found that the stock
+# boards/sdkconfig.ble default (CONFIG_BT_ENABLED=y, NimBLE on core 1)
+# caused an intermittent power-on-reset hang on this same M5STACK_CARDPUTER
+# board/ESP32-S3FN8 combination — see
+# msx_emu_cardputer/doc/cardputer_gotchas.md item 4. Referenced from
+# mpconfigboard.cmake AFTER boards/sdkconfig.ble so these settings win.
+CONFIG_BT_ENABLED=n
+CONFIG_BT_NIMBLE_ENABLED=n
+CONFIG_BT_CONTROLLER_ENABLED=n

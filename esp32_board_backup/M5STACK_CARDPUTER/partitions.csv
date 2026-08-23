@@ -1,0 +1,10 @@
+# Same as ../../partitions-4MiBplus.csv, plus a coredump partition so a
+# crash can be inspected after the fact (`idf.py coredump-info`) even
+# though this board's console is native USB CDC — panics print via
+# UART0/USB-Serial-JTOG instead (neither wired/visible to us), so a live
+# console can't be relied on to see why a crash happened.
+# Name,   Type, SubType,  Offset,  Size, Flags
+nvs,      data, nvs,      0x9000,  0x6000,
+phy_init, data, phy,      0xf000,  0x1000,
+factory,  app,  factory,  0x10000, 0x1F0000,
+coredump, data, coredump, ,        64K,
