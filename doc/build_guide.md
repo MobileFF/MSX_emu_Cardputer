@@ -1,10 +1,36 @@
 # Build Guide
 
-M5Stack Cardputer(ESP32-S3)向けカスタム MicroPython ファームウェアのビルド・
-書き込み手順です。このプロジェクトは MicroPython 本体のポート
-(`ports/esp32`)にカスタムCモジュール(`msx`)を追加する形でビルドします。
+## 配布済みファームウェアを使う場合(ビルド不要・推奨)
 
-## 1. 事前準備
+このリポジトリの [`firmware/firmware_cardputer.bin`](../firmware/firmware_cardputer.bin)
+は、このプロジェクトのMicroPythonアプリケーションコード(`mp/`以下)を
+フリーズドモジュールとして焼き込み済みの、単体で完結したファームウェア
+イメージです。**ビルド環境の構築は不要**で、`esptool` だけで書き込めます。
+
+1. `esptool` をインストールします(`pip install esptool`)。
+2. Cardputerをブートローダーモードにします: USBケーブルを一旦抜き、
+   **BOOT(G0)ボタンを押しながら再接続**(約2秒)してから離してください。
+3. 書き込みます(パーティションテーブル・ブートローダー込みの単一イメージ
+   なので、オフセット `0x0` に書き込むだけで完結します):
+
+```bash
+python -m esptool --port /dev/ttyACM0 --chip esp32s3 -b 460800 \
+  --before default_reset --after hard_reset write_flash \
+  0x0 firmware/firmware_cardputer.bin
+```
+
+4. 書き込み完了後は**手動での再起動が必要**です。USBを一旦抜き、通常起動
+   (BOOTボタンは押さない)で再接続してください。
+5. microSDカードにBIOS・カートリッジROMを配置します([Usage Guide](usage_guide.md)
+   参照)。**これで完了です** — 次回以降は電源投入だけでエミュレータが
+   自動的に起動します(`mpremote`等のツールは不要)。
+
+## ソースからビルドする場合(開発者向け)
+
+Cのコア(`src/`)を変更する場合や、最新のMicroPython/ESP-IDFでビルドし
+直したい場合はこちらの手順に従ってください。
+
+### 1. 事前準備
 
 ```bash
 # MicroPython 本体をチェックアウト
@@ -26,7 +52,7 @@ make -C micropython/mpy-cross
 source esp-idf/export.sh
 ```
 
-## 2. ボード定義の配置
+### 2. ボード定義の配置
 
 `ports/esp32/boards/M5STACK_CARDPUTER/` が MicroPython チェックアウト内に
 必要です。このリポジトリの [`esp32_board_backup/M5STACK_CARDPUTER/`](../esp32_board_backup/M5STACK_CARDPUTER/)
@@ -37,11 +63,17 @@ cp -r esp32_board_backup/M5STACK_CARDPUTER micropython/ports/esp32/boards/
 ```
 
 このボード定義には、Cardputer実機での起動ハング調査で判明した設定
-(Bluetooth無効化・コールドPOR時のブートローダー検証スキップ・CPU 240MHz化)が
-反映済みです。詳細は [cardputer_gotchas.md](cardputer_gotchas.md) と
+(Bluetooth無効化・コールドPOR時のブートローダー検証スキップ・CPU 240MHz化)
+に加え、`mp/`以下のアプリケーションコードをフリーズドモジュールとして
+焼き込む設定(`manifest.py`)が反映済みです。詳細は
+[cardputer_gotchas.md](cardputer_gotchas.md) と
 [development_log.md](development_log.md) を参照してください。
 
-## 3. ビルド
+**`manifest.py`内の`_MSX_CARDPUTER_MP`は、このリポジトリをクローンした
+実際のパスに書き換えてください**(コミットされている値はビルド時の環境の
+パスです)。
+
+### 3. ビルド
 
 ```bash
 cd micropython/ports/esp32
@@ -50,17 +82,17 @@ make BOARD=M5STACK_CARDPUTER \
 ```
 
 `src/*.c` を編集してもインクリメンタルビルドが変更を拾わないことがあります
-(GoogleDrive等のFUSEマウント上で作業している場合のmtime粒度問題)。疑わしい
-場合はビルドディレクトリを削除してクリーンビルドしてください:
+(GoogleDrive等のFUSEマウント上で作業している場合のmtime粒度問題)。`mp/*.py`
+を編集した場合も、フリーズドモジュールに反映するには再ビルドが必要です。
+疑わしい場合はビルドディレクトリを削除してクリーンビルドしてください:
 
 ```bash
 rm -rf build-M5STACK_CARDPUTER
 ```
 
-## 4. 書き込み
+### 4. 書き込み
 
-Cardputerをブートローダーモードにします: **USBケーブルを一旦抜き、BOOT(G0)
-ボタンを押しながら再接続(約2秒)**してから離してください。
+Cardputerをブートローダーモードにします(前述と同じ手順)。
 
 ```bash
 cd build-M5STACK_CARDPUTER
@@ -68,32 +100,44 @@ python -m esptool --port /dev/ttyACM0 --chip esp32s3 -b 460800 \
   --before default_reset --after hard_reset write_flash "@flash_args"
 ```
 
-書き込み完了後は**手動での再起動が必要**です。USBを一旦抜き、通常起動
-(BOOTボタンは押さない)で再接続してください。
+書き込み完了後は手動での再起動が必要です(前述と同じ)。
 
 `machine.bootloader()` をPythonから呼び出してのリブートは避けてください
 (実機で正常に戻らなくなり、フルサイクル電源断が必要になった実績があります)。
 
-## 5. アプリケーションファイルの配置
-
-`mp/` 以下の `.py` ファイルを `mpremote` でデバイスのファイルシステムに
-コピーします(このプロジェクトはフリーズドモジュールを使わない設計です):
+配布用の単一マージイメージ(`firmware/firmware_cardputer.bin`)を自分で
+生成する場合:
 
 ```bash
-cd mp
-for f in *.py; do mpremote connect /dev/ttyACM0 fs cp "$f" ":$f"; done
+python -m esptool --chip esp32s3 merge_bin \
+  --flash_mode dio --flash_freq 80m --flash_size 4MB \
+  -o firmware_cardputer.bin \
+  0x0 bootloader/bootloader.bin \
+  0x8000 partition_table/partition-table.bin \
+  0x10000 micropython.bin
 ```
 
-`main_cardputer.py` を起動するには:
+### 5. 開発中の個別ファイル上書き
+
+`mp/*.py` を1ファイルだけ試したい場合、毎回フルビルドし直さなくても
+`mpremote fs cp` でファイルシステムに直接コピーすれば即座に反映されます
+(MicroPythonはフリーズドモジュールより実ファイルシステム上のファイルを
+優先して読み込むため、これがフリーズド版より優先されます):
 
 ```bash
-mpremote connect /dev/ttyACM0 run main_cardputer.py
+mpremote connect /dev/ttyACM0 fs cp mp/main_cardputer.py :main_cardputer.py
+mpremote connect /dev/ttyACM0 run mp/main_cardputer.py
 ```
 
-MicroPythonの`_boot.py`が自動的にファイルシステムをマウント・フォーマットする
-ため、初回起動時に特別な準備は不要です。
+**注意**: この方法で上書きしたファイルは、フリーズドモジュールを内蔵した
+新しいファームウェアを焼き直しても消えずに残り、優先され続けます。配布用の
+クリーンな状態に戻すには、ファイルシステム上のコピーを削除してください:
 
-## 6. 動作確認
+```bash
+mpremote connect /dev/ttyACM0 exec "import uos; uos.remove('main_cardputer.py')"
+```
+
+### 6. 動作確認
 
 ```bash
 mpremote connect /dev/ttyACM0 exec "print('hello')"

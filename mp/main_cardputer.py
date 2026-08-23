@@ -22,10 +22,12 @@ empty cartridge slot.
 Save/load state: hold Fn and press S to save, L to load (see
 cardputer_msx_keymap.py's _SAVE_POS/_LOAD_POS) — to /sd/msx/save.bin.
 Mute: hold OPT and press M to toggle audio on/off (see that same
-module's _OPT_POS/_MUTE_POS and toggle_mute() below). Both show a brief
-on-screen confirmation via cardputer_menu.py's show_message_ingame()
-(see that module's docstring for how — the raw driver can't be used
-anymore once msxdisp owns the SPI bus).
+module's _OPT_POS/_MUTE_POS and toggle_mute() below). Pause: hold OPT
+and press P to freeze/unfreeze emulation entirely, like a real MSX's
+PAUSE key (_OPT_POS/_PAUSE_POS and toggle_pause() below). All three show
+a brief on-screen confirmation via cardputer_menu.py's
+show_message_ingame() (see that module's docstring for how — the raw
+driver can't be used anymore once msxdisp owns the SPI bus).
 
 If config.txt has no 'cart' line, a boot-time ROM selector
 (cardputer_menu.py::select_rom(), ';' / '.' to move, ENTER to pick) lists
@@ -177,6 +179,21 @@ def toggle_mute():
     _flash_message("MUTED" if _muted else "UNMUTED")
 
 
+# Pause (OPT+P — see cardputer_msx_keymap.py's _OPT_POS/_PAUSE_POS), like
+# a real MSX's PAUSE key: the main loop below skips msx.run_frame() (and
+# therefore rendering/audio) entirely while paused, freezing CPU/VDP/PSG
+# state exactly where it was — kb.poll() keeps running so OPT+P can
+# unpause. Distinct from mute: muting keeps the game running silently,
+# pausing freezes it.
+_paused = False
+
+
+def toggle_pause():
+    global _paused
+    _paused = not _paused
+    _flash_message("PAUSED" if _paused else "RESUMED")
+
+
 def run():
     msx.init()
 
@@ -204,7 +221,8 @@ def run():
     # before msx.reset() — see cardputer_menu.py's module docstring for
     # why that's safe (nothing reaches the MSX key matrix during selection).
     kb = CardputerKeyboard(msx, save_cb=save_state, load_cb=load_state,
-                            extra_xy=extra_xy, mute_cb=toggle_mute)
+                            extra_xy=extra_xy, mute_cb=toggle_mute,
+                            pause_cb=toggle_pause)
 
     cart_path = cfg.get('cart')
     if not cart_path and has_sd:
@@ -278,6 +296,14 @@ def run():
     frame = 0
     t0 = time.ticks_ms()
     while True:
+        if _paused:
+            # Frozen: no run_frame()/render()/audio, so CPU/VDP/PSG state
+            # sits exactly where it was — just keep polling so OPT+P can
+            # unpause. See toggle_pause()'s docstring.
+            kb.poll()
+            frame += 1
+            continue
+
         msx.run_frame()
         if _message_hold > 0:
             # Hold whatever show_message_ingame() drew (SAVED/LOADED) on

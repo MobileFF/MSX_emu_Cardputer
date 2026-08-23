@@ -6,11 +6,40 @@
 # ENODEV) since nothing ever called inisetup.setup().
 include("$(PORT_DIR)/boards/manifest.py")
 
-# This board previously (mistakenly, inherited from an earlier copy-paste
-# of the sibling PB-1000_emu_cardputer project's manifest) froze that
-# project's Python modules into the firmware image. This MSX emulator
-# doesn't use frozen modules at all — mp/*.py is deployed post-build via
-# `mpremote fs cp` (see .claude/skills/build-and-flash/SKILL.md and
-# README.md's quickstart), so no freeze() is needed here. If frozen
-# modules are added later for faster boot / less mpremote juggling, they
-# should be this project's own mp/*.py files, not another project's.
+# --- MSX emulator application code, frozen for a plug-and-play out-of-
+# box experience -----------------------------------------------------
+#
+# Everything under mp/ (this project's own Python code) gets frozen into
+# the firmware image, so a fresh flash + a microSD card with BIOS/ROMs
+# is enough to boot straight into the emulator — no `mpremote fs cp`
+# step required. mp/entry/main.py is frozen under the literal module
+# path "main.py" so MicroPython auto-runs it after boot (see that file's
+# own docstring).
+#
+# During development, override any individual file by copying a real
+# one to the filesystem with `mpremote fs cp <file> :<file>` — MicroPython
+# resolves filesystem modules before frozen ones, so a filesystem copy
+# always takes priority over its frozen counterpart without needing a
+# firmware rebuild.
+#
+# NOTE: adjust MSX_CARDPUTER_MP below to wherever you've cloned this
+# repository if it differs from the path used when this file was
+# committed.
+_MSX_CARDPUTER_MP = "/mnt/chromeos/GoogleDrive/MyDrive/M5Stack/msx_emu_cardputer/mp"
+
+freeze(
+    _MSX_CARDPUTER_MP,
+    (
+        "cardputer_audio.py",
+        "cardputer_keyboard.py",
+        "cardputer_menu.py",
+        "cardputer_msx_keymap.py",
+        "cardputer_text.py",
+        "main_cardputer.py",
+        "msx_keymap.py",
+        "msx_sd.py",
+        "sdcard.py",
+        "st7789_cardputer.py",
+    ),
+)
+freeze(_MSX_CARDPUTER_MP + "/entry", ("main.py",))

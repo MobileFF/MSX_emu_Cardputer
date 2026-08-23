@@ -23,7 +23,7 @@ state and only pushes the one row that actually changed per edge.
 Fn is a local layer-shift (never forwarded as a scancode), matching
 cardputer_keymap.py's own convention on the sibling PB-1000_emu_cardputer
 project — same physical key position (0, 2), same reasoning. OPT ((1, 3))
-gets the same treatment, used only for the OPT+M mute toggle below —
+gets the same treatment, used for the OPT+M mute / OPT+P pause toggles below —
 Cardputer's separate ALT key still sends GRAPH normally.
 """
 
@@ -72,11 +72,13 @@ _SAVE_POS = (3, 2)   # 's'
 _LOAD_POS = (10, 2)  # 'l'
 
 # OPT is a second local layer-shift, same treatment as Fn (never forwarded
-# as a scancode) — used only for OPT+M (mute toggle) below. Cardputer has
-# a separate ALT key (a different physical position, (2, 3)) that still
-# sends GRAPH normally, so this doesn't remove keyboard access to GRAPH.
-_OPT_POS  = (1, 3)  # 'OPT'
-_MUTE_POS = (9, 3)  # 'm'
+# as a scancode) — used for OPT+M (mute toggle) and OPT+P (pause toggle)
+# below. Cardputer has a separate ALT key (a different physical position,
+# (2, 3)) that still sends GRAPH normally, so this doesn't remove
+# keyboard access to GRAPH.
+_OPT_POS   = (1, 3)   # 'OPT'
+_MUTE_POS  = (9, 3)   # 'm'
+_PAUSE_POS = (10, 1)  # 'p' — like a real MSX's PAUSE key
 
 # Name -> HID scancode, for /sd/msx/keymap.txt (see parse_keymap_file()
 # below and doc/usage_guide.md's "キーマップのカスタマイズ" section). Only names
@@ -145,8 +147,8 @@ class MsxKeyEdgeTracker:
     changes mid-hold) — see cardputer_msx_keymap.py's module docstring.
 
     save_cb/load_cb (optional, no-arg callables) fire once on the Fn+S /
-    Fn+L press edge (not on release, not repeated while held). mute_cb
-    likewise fires once on the OPT+M press edge.
+    Fn+L press edge (not on release, not repeated while held). mute_cb/
+    pause_cb likewise fire once on the OPT+M / OPT+P press edge.
 
     extra_xy (optional dict {(x, y): scancode}, see parse_keymap_file())
     lets a position send a fixed scancode regardless of Fn state — takes
@@ -156,11 +158,12 @@ class MsxKeyEdgeTracker:
     without disturbing the normal typing layout underneath."""
 
     def __init__(self, msx_module, save_cb=None, load_cb=None, extra_xy=None,
-                 mute_cb=None):
+                 mute_cb=None, pause_cb=None):
         self._msx = msx_module
         self._save_cb = save_cb
         self._load_cb = load_cb
         self._mute_cb = mute_cb
+        self._pause_cb = pause_cb
         self._extra_xy = extra_xy or {}
         self._fn_held = False
         self._opt_held = False
@@ -186,6 +189,10 @@ class MsxKeyEdgeTracker:
         if self._opt_held and pressed and (x, y) == _MUTE_POS:
             if self._mute_cb is not None:
                 self._mute_cb()
+            return
+        if self._opt_held and pressed and (x, y) == _PAUSE_POS:
+            if self._pause_cb is not None:
+                self._pause_cb()
             return
 
         if pressed:
