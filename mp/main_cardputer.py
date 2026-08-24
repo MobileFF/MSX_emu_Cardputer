@@ -24,8 +24,9 @@ cardputer_msx_keymap.py's _SAVE_POS/_LOAD_POS) — to /sd/msx/save.bin.
 Mute: hold OPT and press M to toggle audio on/off (see that same
 module's _OPT_POS/_MUTE_POS and toggle_mute() below). Pause: hold OPT
 and press P to freeze/unfreeze emulation entirely, like a real MSX's
-PAUSE key (_OPT_POS/_PAUSE_POS and toggle_pause() below). All three show
-a brief on-screen confirmation via cardputer_menu.py's
+PAUSE key (_OPT_POS/_PAUSE_POS and toggle_pause() below) — pausing also
+shows the battery percentage (cardputer_battery.py) at the top right.
+All three show an on-screen confirmation via cardputer_menu.py's
 show_message_ingame() (see that module's docstring for how — the raw
 driver can't be used anymore once msxdisp owns the SPI bus).
 
@@ -58,6 +59,7 @@ import msxdisp
 from cardputer_keyboard import CardputerKeyboard
 from cardputer_audio import CardputerAudio
 from cardputer_menu import select_rom, show_message_ingame, configure_keymap, KEYCONFIG_ENTRY
+import cardputer_battery
 from cardputer_msx_keymap import parse_keymap_file
 
 CONFIG_PATH = "/sd/msx/config.txt"
@@ -133,9 +135,9 @@ MESSAGE_FRAMES = 20
 _message_hold = 0
 
 
-def _flash_message(text):
+def _flash_message(text, right_text=None):
     global _message_hold
-    show_message_ingame(msx, text)
+    show_message_ingame(msx, text, right_text=right_text)
     msxdisp.render(msx.get_framebuf_view(), msx.get_palette565_view())
     _message_hold = MESSAGE_FRAMES
 
@@ -184,14 +186,21 @@ def toggle_mute():
 # therefore rendering/audio) entirely while paused, freezing CPU/VDP/PSG
 # state exactly where it was — kb.poll() keeps running so OPT+P can
 # unpause. Distinct from mute: muting keeps the game running silently,
-# pausing freezes it.
+# pausing freezes it. The "PAUSED" message is drawn with the battery
+# percentage (cardputer_battery.py) right-aligned in the same row, since
+# pause is the one moment the screen isn't being redrawn every frame
+# anyway — a good time to check it without needing a dedicated menu.
 _paused = False
 
 
 def toggle_pause():
     global _paused
     _paused = not _paused
-    _flash_message("PAUSED" if _paused else "RESUMED")
+    if _paused:
+        pct = cardputer_battery.read_percent()
+        _flash_message("PAUSED", right_text=f"{pct}%" if pct is not None else None)
+    else:
+        _flash_message("RESUMED")
 
 
 def run():
@@ -223,6 +232,11 @@ def run():
     kb = CardputerKeyboard(msx, save_cb=save_state, load_cb=load_state,
                             extra_xy=extra_xy, mute_cb=toggle_mute,
                             pause_cb=toggle_pause)
+
+    # Warm up the battery ADC now (see cardputer_battery.py's docstring
+    # for why this can't wait until the first OPT+P) rather than inside
+    # toggle_pause()'s call stack, reached from kb.poll() mid-frame.
+    cardputer_battery.init()
 
     cart_path = cfg.get('cart')
     if not cart_path and has_sd:

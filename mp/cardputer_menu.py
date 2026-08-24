@@ -53,6 +53,8 @@ MSX_PAL_WHITE = 15
 _UP_XY     = (11, 2)  # ';'
 _DOWN_XY   = (11, 3)  # '.'
 _ENTER_XY  = (13, 2)  # ENTER
+_ESC_XY    = (0, 0)   # '`' (FN + this = ESC, see cardputer_msx_keymap.py's FN_XY)
+_FN_XY     = (0, 2)   # 'FN'
 
 
 def _xy_to_ij(x, y):
@@ -72,17 +74,22 @@ def _xy_to_ij(x, y):
 _UP_IJ = _xy_to_ij(*_UP_XY)
 _DOWN_IJ = _xy_to_ij(*_DOWN_XY)
 _ENTER_IJ = _xy_to_ij(*_ENTER_XY)
+_ESC_IJ = _xy_to_ij(*_ESC_XY)
+_FN_IJ = _xy_to_ij(*_FN_XY)
 
 
 def _read_edges(kb, prev):
     """One scan + edge-detect pass. Returns (up_pressed, down_pressed,
-    enter_pressed) — True only on the press edge — and the new raw state
-    to pass as `prev` next call."""
+    enter_pressed, esc_pressed) — True only on the press edge (esc is FN
+    held + '`' pressed, matching cardputer_msx_keymap.py's FN_XY ESC
+    mapping) — and the new raw state to pass as `prev` next call."""
     state = kb._scan_raw()
     up = state[_UP_IJ[0]][_UP_IJ[1]] and not prev[_UP_IJ[0]][_UP_IJ[1]]
     down = state[_DOWN_IJ[0]][_DOWN_IJ[1]] and not prev[_DOWN_IJ[0]][_DOWN_IJ[1]]
     enter = state[_ENTER_IJ[0]][_ENTER_IJ[1]] and not prev[_ENTER_IJ[0]][_ENTER_IJ[1]]
-    return up, down, enter, state
+    esc = (state[_FN_IJ[0]][_FN_IJ[1]] and state[_ESC_IJ[0]][_ESC_IJ[1]]
+           and not prev[_ESC_IJ[0]][_ESC_IJ[1]])
+    return up, down, enter, esc, state
 
 
 def select_rom(kb, disp, roms, title="Select ROM"):
@@ -115,7 +122,7 @@ def select_rom(kb, disp, roms, title="Select ROM"):
     draw()
     prev = [[False] * 7 for _ in range(8)]
     while True:
-        up, down, enter, prev = _read_edges(kb, prev)
+        up, down, enter, esc, prev = _read_edges(kb, prev)
         if enter:
             return roms[sel]
         moved = False
@@ -140,7 +147,6 @@ def select_rom(kb, disp, roms, title="Select ROM"):
 # keymap.txt; this on-device UI intentionally covers only the common case
 # so the list fits on screen without scrolling.
 _ASSIGNABLE = ["UP", "DOWN", "LEFT", "RIGHT", "SPACE", "ENTER"]
-_DONE = "完了(保存して戻る)"
 
 # Reverse of NAME_TO_SC, for showing what's currently bound to each
 # function and what key was just pressed, using a short human label
@@ -185,8 +191,8 @@ def _wait_for_new_keypress(kb):
 def configure_keymap(kb, disp, path):
     """Interactive key-config screen: pick a target MSX function from
     _ASSIGNABLE, then press the physical key to bind it to (Fn-independent
-    — see cardputer_msx_keymap.py's extra_xy). Repeats until '完了' is
-    chosen. Loads any existing /sd/msx/keymap.txt first so unrelated
+    — see cardputer_msx_keymap.py's extra_xy). Repeats until ESC (FN+`) is
+    pressed. Loads any existing /sd/msx/keymap.txt first so unrelated
     hand-edited bindings aren't lost, and re-saves the whole file on each
     binding (so a power loss mid-session doesn't discard earlier changes
     made in the same visit). Returns the resulting {(x, y): scancode}
@@ -195,7 +201,7 @@ def configure_keymap(kb, disp, path):
     was already built from the pre-edit file contents."""
     overrides = parse_keymap_file(path)
     canvas = TextCanvas(disp)
-    entries = _ASSIGNABLE + [_DONE]
+    entries = _ASSIGNABLE
 
     def current_label(name):
         sc = NAME_TO_SC[name]
@@ -213,17 +219,18 @@ def configure_keymap(kb, disp, path):
             for i, name in enumerate(entries):
                 color = C_YELLOW if i == sel else C_WHITE
                 prefix = ">" if i == sel else " "
-                if name == _DONE:
-                    canvas.text_row(f"{prefix}{name}", i + 1, color)
-                else:
-                    label = current_label(name)
-                    canvas.text_row(f"{prefix}{name:<8}{label}", i + 1, color)
+                label = current_label(name)
+                canvas.text_row(f"{prefix}{name:<8}{label}", i + 1, color)
+            # ASCII only: framebuf's built-in font has no glyphs for
+            # Japanese, so a Japanese label here would render as blanks.
+            canvas.text_row("ESC: back", len(entries) + 1, C_GRAY)
 
         draw()
         prev = [[False] * 7 for _ in range(8)]
+        esc = False
         while True:
-            up, down, enter, prev = _read_edges(kb, prev)
-            if enter:
+            up, down, enter, esc, prev = _read_edges(kb, prev)
+            if enter or esc:
                 break
             moved = False
             if down and sel < len(entries) - 1:
@@ -236,10 +243,10 @@ def configure_keymap(kb, disp, path):
                 draw()
             time.sleep_ms(20)
 
-        chosen = entries[sel]
-        if chosen == _DONE:
+        if esc:
             break
 
+        chosen = entries[sel]
         sc = NAME_TO_SC[chosen]
         canvas.clear()
         canvas.text_row(f"Press key for {chosen}", 0, C_CYAN)
@@ -276,11 +283,15 @@ def _save_keymap_file(path, overrides):
         f.write(''.join(lines))
 
 
-def show_message_ingame(msx_module, text):
+def show_message_ingame(msx_module, text, right_text=None):
     """Draw one line of text into the top-left of the MSX's own
     framebuffer — see module docstring for why this (not the raw driver)
-    is the only option once msxdisp owns the display bus."""
+    is the only option once msxdisp owns the display bus. right_text, if
+    given, is right-aligned in the same row (e.g. battery percentage
+    while paused — see main_cardputer.py's toggle_pause())."""
     buf = msx_module.get_framebuf_view()
     fb = framebuf.FrameBuffer(buf, MSX_FB_W, MSX_FB_H, framebuf.GS4_HMSB)
     fb.fill_rect(0, 0, MSX_FB_W, 10, MSX_PAL_BLACK)
     fb.text(text[:32], 0, 1, MSX_PAL_WHITE)
+    if right_text:
+        fb.text(right_text, MSX_FB_W - len(right_text) * 8, 1, MSX_PAL_WHITE)

@@ -31,6 +31,7 @@ freeze(
     _MSX_CARDPUTER_MP,
     (
         "cardputer_audio.py",
+        "cardputer_battery.py",
         "cardputer_keyboard.py",
         "cardputer_menu.py",
         "cardputer_msx_keymap.py",
