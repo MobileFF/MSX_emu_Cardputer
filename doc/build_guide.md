@@ -10,7 +10,20 @@
 1. `esptool` をインストールします(`pip install esptool`)。
 2. Cardputerをブートローダーモードにします: USBケーブルを一旦抜き、
    **BOOT(G0)ボタンを押しながら再接続**(約2秒)してから離してください。
-3. 書き込みます(パーティションテーブル・ブートローダー込みの単一イメージ
+3. **初めて書き込む場合や、他のファームウェア(M5Stack純正、PB-1000
+   エミュレータ等)が入っていた場合**は、先にフラッシュ全体を消去します。
+   **内蔵フラッシュの内容はすべて消えます**(SDカードには影響しません)。
+   必要なら先に `read_flash` でバックアップしてください:
+
+```bash
+python -m esptool --port /dev/ttyACM0 --chip esp32s3 erase_flash
+```
+
+   以前のデータが残っていると、内蔵ファイル領域を読み込めず、
+   `The filesystem appears to be corrupted.` を繰り返して起動しません。
+   このエミュレータの以前の版から更新する場合、消去は不要です。
+
+4. 書き込みます(パーティションテーブル・ブートローダー込みの単一イメージ
    なので、オフセット `0x0` に書き込むだけで完結します):
 
 ```bash
@@ -19,9 +32,9 @@ python -m esptool --port /dev/ttyACM0 --chip esp32s3 -b 460800 \
   0x0 firmware/firmware_cardputer.bin
 ```
 
-4. 書き込み完了後は**手動での再起動が必要**です。USBを一旦抜き、通常起動
+5. 書き込み完了後は**手動での再起動が必要**です。USBを一旦抜き、通常起動
    (BOOTボタンは押さない)で再接続してください。
-5. microSDカードにBIOS・カートリッジROMを配置します([Usage Guide](usage_guide.md)
+6. microSDカードにBIOS・カートリッジROMを配置します([Usage Guide](usage_guide.md)
    参照)。**これで完了です** — 次回以降は電源投入だけでエミュレータが
    自動的に起動します(`mpremote`等のツールは不要)。
 
@@ -34,7 +47,8 @@ Cのコア(`src/`)を変更する場合や、最新のMicroPython/ESP-IDFでビ�
 
 ```bash
 # MicroPython 本体をチェックアウト
-git clone https://github.com/micropython/micropython.git
+# (配布イメージは v1.28.0 でビルド)
+git clone --branch v1.28.0 https://github.com/micropython/micropython.git
 git -C micropython submodule update --init lib/berkeley-db-1.xx lib/micropython-lib
 
 # ESP-IDF v5.5.2 をチェックアウト・インストール
@@ -81,6 +95,10 @@ make BOARD=M5STACK_CARDPUTER \
   USER_C_MODULES="<このリポジトリの絶対パス>/src/msx/micropython_esp32.cmake"
 ```
 
+兄弟プロジェクトのPB-1000エミュレータも同じボード名`M5STACK_CARDPUTER`を
+使いますが、ボード定義の内容は異なります。両方をビルドする場合は、
+MicroPythonのチェックアウトを分けてください。
+
 `src/*.c` を編集してもインクリメンタルビルドが変更を拾わないことがあります
 (GoogleDrive等のFUSEマウント上で作業している場合のmtime粒度問題)。`mp/*.py`
 を編集した場合も、フリーズドモジュールに反映するには再ビルドが必要です。
@@ -100,7 +118,10 @@ python -m esptool --port /dev/ttyACM0 --chip esp32s3 -b 460800 \
   --before default_reset --after hard_reset write_flash "@flash_args"
 ```
 
-書き込み完了後は手動での再起動が必要です(前述と同じ)。
+書き込み完了後は手動での再起動が必要です(前述と同じ)。`partitions.csv`を
+変更した場合は、`micropython.bin`だけでなくパーティション表も書き込んで
+ください。`msxcart`のない古い表のままだと、Mega ROMは低速なページ
+キャッシュ方式で動作します。
 
 `machine.bootloader()` をPythonから呼び出してのリブートは避けてください
 (実機で正常に戻らなくなり、フルサイクル電源断が必要になった実績があります)。
