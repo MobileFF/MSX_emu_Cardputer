@@ -134,9 +134,25 @@ def handoff_to_msxdisp():
 MESSAGE_FRAMES = 20
 _message_hold = 0
 
+# Auto render on CPU core 0 (2026-12-24, msxdisp.set_auto_render() — see
+# src/msx_display.c): every _render_every-th frame is drawn from inside
+# msx.run_frame() by a core-0 task, so the main loop no longer pays the
+# ~10ms SPI blit. 1 = every frame (a frame is skipped automatically while
+# the previous one is still being sent). config.txt: render_every=.
+# _auto_render False = the task couldn't be started; the loop then draws
+# every RENDER_SKIP-th frame itself, as before.
+_render_every = 1
+_auto_render = False
+
+
+def _set_auto_render(on):
+    if _auto_render:
+        msxdisp.set_auto_render(_render_every if on else 0)
+
 
 def _flash_message(text, right_text=None):
     global _message_hold
+    _set_auto_render(False)   # keep the message: no frame may overwrite it
     show_message_ingame(msx, text, right_text=right_text)
     msxdisp.render(msx.get_framebuf_view(), msx.get_palette565_view())
     _message_hold = MESSAGE_FRAMES
@@ -208,6 +224,18 @@ def run():
 
     has_sd = msx_sd.mount_sd()
     cfg = load_config(CONFIG_PATH) if has_sd else {}
+    global _render_every
+    if cfg.get('render_every'):
+        try:
+            _render_every = max(1, int(cfg['render_every']))
+        except ValueError:
+            print(f"config.txt: bad render_every: {cfg['render_every']!r}")
+    if cfg.get('sd_baud'):
+        # Optional SD block-transfer clock (Hz) — see msx_sd.set_data_baud().
+        try:
+            msx_sd.set_data_baud(int(cfg['sd_baud']))
+        except ValueError:
+            print(f"config.txt: bad sd_baud: {cfg['sd_baud']!r}")
 
     spi, disp = init_panel()
 
@@ -306,7 +334,13 @@ def run():
     # flat 3 for every cart, same as plain ROMs.
     RENDER_SKIP = 4
 
-    global _message_hold
+    global _message_hold, _auto_render
+    try:
+        msxdisp.set_auto_render(_render_every)
+        _auto_render = True
+        print(f"Auto render on core 0, every {_render_every} frame(s)")
+    except OSError as e:
+        print(f"Auto render unavailable ({e}) — rendering every {RENDER_SKIP} frames")
     frame = 0
     t0 = time.ticks_ms()
     while True:
@@ -324,7 +358,9 @@ def run():
             # screen without msxdisp overwriting it — see the module-level
             # comment above _message_hold.
             _message_hold -= 1
-        elif frame % RENDER_SKIP == 0:
+            if _message_hold == 0:
+                _set_auto_render(True)
+        elif not _auto_render and frame % RENDER_SKIP == 0:
             msxdisp.render(msx.get_framebuf_view(), msx.get_palette565_view())
         kb.poll()
         audio.service()
@@ -333,8 +369,10 @@ def run():
         if frame % 300 == 0:
             elapsed = time.ticks_diff(time.ticks_ms(), t0)
             fps = 300_000 / elapsed if elapsed > 0 else 0.0
+            drawn, skipped = msxdisp.get_render_stats()
             print(f"MSX FPS (emulated, not necessarily visible): {fps:.1f}  "
-                  f"audio ring: {msx.get_audio_ring_level()}")
+                  f"audio ring: {msx.get_audio_ring_level()}  "
+                  f"render drawn/skipped: {drawn}/{skipped}")
             t0 = time.ticks_ms()
 
 

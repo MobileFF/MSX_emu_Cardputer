@@ -2,11 +2,23 @@
 MSX1 keyboard matrix mapping
 USB HID keycode → (row, col_bit) in the MSX 11×8 matrix.
 
-Matrix layout (active-low: bit=0 means key pressed):
+Matrix layout (active-low: bit=0 means key pressed). This is the
+JAPANESE MSX matrix (this project boots MSX_jp.rom by default — see
+msx_sd.DEFAULT_BIOS). Rows 1 and 2 were ported from MSX_emu_pico2's
+2026-09-15/19 fix (verified there against
+http://d4.princess.ne.jp/msx/datas/keyscan.html): the earlier table had
+M at row 2 bit0 (displacing ":"/"*"), comma/period/slash one bit off,
+and @/[/¥ swapped in row 1, so M, ",", ".", "/" and "@" typed the wrong
+characters and ":" could not be typed at all.
+
+Keys are mapped by *position* (JIS layout), same as the Pico 2 build:
+on Cardputer's US-printed keyboard "=" types ^, "[" types @, "]" types
+[, "\" types ], "'" types :, and "`" types _ (¥ has no Cardputer key).
+
   Row  Col:  7      6      5      4      3      2      1      0
    0         7      6      5      4      3      2      1      0
-   1         ;      ]      [      \      =      -      9      8
-   2         B      A      ~      `      /      .      ,      M
+   1         ;      [      @      ¥      ^      -      9      8
+   2         B      A      _      /      .      ,      ]     :/*
    3         J      I      H      G      F      E      D      C
    4         R      Q      P      O      N      M      L      K
    5         Z      Y      X      W      V      U      T      S
@@ -36,23 +48,25 @@ HID_TO_MSX = {
     0x23: (0, 0x40),  # 6
     0x24: (0, 0x80),  # 7
 
-    # Row 1: 8, 9, -, =, [, ], \, ;
+    # Row 1: 8, 9, -, ^, ¥, @, [, ;
     0x25: (1, 0x01),  # 8
     0x26: (1, 0x02),  # 9
     0x2D: (1, 0x04),  # -
-    0x2E: (1, 0x08),  # =
-    0x2F: (1, 0x10),  # [
-    0x30: (1, 0x20),  # ]
-    0x31: (1, 0x40),  # \ (backslash)
+    0x2E: (1, 0x08),  # ^ (JIS "^" key / US "=" key)
+    0x89: (1, 0x10),  # ¥ (JIS "¥" key, Int'l 3)
+    0x2F: (1, 0x20),  # @ (JIS "@" key / US "[" key)
+    0x30: (1, 0x40),  # [ (JIS "[" key / US "]" key)
     0x33: (1, 0x80),  # ;
 
-    # Row 2: M, comma, period, /, ` (grave), ~(shift+`), A, B
-    0x10: (2, 0x01),  # M
-    0x36: (2, 0x02),  # ,
-    0x37: (2, 0x04),  # .
-    0x38: (2, 0x08),  # /
-    0x35: (2, 0x10),  # ` (grave / tilde)
-    # 0x35 with shift → ~ but HID only sees 0x35 + shift modifier
+    # Row 2: :, ], comma, period, /, _, A, B
+    0x34: (2, 0x01),  # : / * (JIS ":" key / US "'" key)
+    0x31: (2, 0x02),  # ] (JIS "]" key / US "\" key)
+    0x32: (2, 0x02),  # ] (Non-US "#"/"~" fallback)
+    0x36: (2, 0x04),  # ,
+    0x37: (2, 0x08),  # .
+    0x38: (2, 0x10),  # /
+    0x87: (2, 0x20),  # _ (JIS "_" / "ろ" key, Int'l 1)
+    0x35: (2, 0x20),  # _ (US grave/tilde key)
     0x04: (2, 0x40),  # A
     0x05: (2, 0x80),  # B
 
@@ -66,10 +80,10 @@ HID_TO_MSX = {
     0x0C: (3, 0x40),  # I
     0x0D: (3, 0x80),  # J
 
-    # Row 4: K, L, M(dup), N, O, P, Q, R
+    # Row 4: K, L, M, N, O, P, Q, R
     0x0E: (4, 0x01),  # K
     0x0F: (4, 0x02),  # L
-    # 0x10 M already in row2
+    0x10: (4, 0x04),  # M
     0x11: (4, 0x08),  # N
     0x12: (4, 0x10),  # O
     0x13: (4, 0x20),  # P

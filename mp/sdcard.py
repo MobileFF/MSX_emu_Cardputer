@@ -1,6 +1,12 @@
 """
 MicroPython driver for SD cards using SPI bus.
 
+msx_emu_cardputer copy: synced with MSX_emu_pico2's mp/sdcard.py
+(2026-10-13 version — token-wait busy-poll, 2-byte CRC transfers,
+readblocks()/writeblocks() retries, CMD12 post-stop busy wait), plus the
+CMD12-on-timeout fix from MSX_emu_pico2's C driver (modsdcard_c.c,
+2026-11-12) — see _readblocks_once().
+
 Requires an SPI bus and a CS pin.  Provides readblocks and writeblocks
 methods so the device can be mounted as a filesystem.
 
@@ -22,6 +28,8 @@ import time
 
 
 _CMD_TIMEOUT = const(500)
+# Max byte-reads to wait for the post-CMD12 busy (0x00) to clear.
+_BUSY_TIMEOUT = const(50000)
 
 _R1_IDLE_STATE = const(1 << 0)
 _R1_ERASE_RESET = const(1 << 1)
@@ -174,6 +182,29 @@ class SDCard:
         self.spi.write(b"\xff")
         return -1
 
+    # 2026-10-13: data-start-token wait tuning. Every other busy-wait loop
+    # in this file (cmd()'s R1-response wait, write()/write_token()'s
+    # write-complete wait, _readblocks_once()'s CMD12 busy wait) polls at
+    # full SPI speed with no sleep at all. This loop used to be the one
+    # exception: it called time.sleep_ms(1) on *every* failed poll,
+    # unconditionally, even though on real hardware the data token
+    # typically arrives within a handful of byte-times (sub-millisecond).
+    # Since readinto() runs once per 512-byte block -- including every
+    # sub-block of a CMD18 multi-block transfer -- that stray ~1ms of
+    # pure sleep latency was being paid per block. On a multi-thousand-
+    # block sequential transfer (e.g. the Mega ROM SD->flash cache copy,
+    # see msx_menu.py's _copy_to_flash_cache()) this adds up to multiple
+    # seconds of dead time that has nothing to do with actual SPI bus
+    # bandwidth or the card's real response latency.
+    #
+    # Fix: busy-poll (no sleep) for the first _FAST_POLL iterations --
+    # covers the common case at essentially zero added latency, matching
+    # every other wait loop in this file -- and only fall back to
+    # sleep_ms(1) polling once that fast phase is exhausted, so a
+    # genuinely slow card still gets close to the original ~500ms worst-
+    # case timeout grace before this raises OSError.
+    _FAST_POLL = 100
+
     def readinto(self, buf):
         self.cs(0)
 
@@ -182,7 +213,8 @@ class SDCard:
             self.spi.readinto(self.tokenbuf, 0xFF)
             if self.tokenbuf[0] == _TOKEN_DATA:
                 break
-            time.sleep_ms(1)
+            if i >= self._FAST_POLL:
+                time.sleep_ms(1)
         else:
             self.cs(1)
             raise OSError("timeout waiting for response")
@@ -193,9 +225,10 @@ class SDCard:
             mv = mv[: len(buf)]
         self.spi.write_readinto(mv, buf)
 
-        # read checksum
-        self.spi.write(b"\xff")
-        self.spi.write(b"\xff")
+        # read checksum (2 bytes in one transfer instead of two 1-byte
+        # calls -- same bytes on the wire, one fewer Python/SPI call per
+        # block)
+        self.spi.write(b"\xff\xff")
 
         self.cs(1)
         self.spi.write(b"\xff")
@@ -203,11 +236,11 @@ class SDCard:
     def write(self, token, buf):
         self.cs(0)
 
-        # send: start of block, data, checksum
+        # send: start of block, data, checksum (2 bytes in one call --
+        # see the comment above readinto()'s own checksum read)
         self.spi.read(1, token)
         self.spi.write(buf)
-        self.spi.write(b"\xff")
-        self.spi.write(b"\xff")
+        self.spi.write(b"\xff\xff")
 
         # check valid response
         if (self.spi.read(1, 0xFF)[0] & 0x1F) != 0x05:
@@ -233,38 +266,128 @@ class SDCard:
         self.cs(1)
         self.spi.write(b"\xff")
 
+    # Every self.spi.init() call below passes polarity=0, phase=0 explicitly
+    # (not just baudrate=) — kept from the Pico 2 build, where the SD card
+    # shares its SPI bus with the LCD/HDMI and a baudrate-only init() would
+    # leave the bus in another device's SPI mode. On Cardputer the SD card
+    # has its own bus, so this is just harmless belt-and-braces.
+    #
+    # 2026-09-06: readblocks()/writeblocks() themselves now retry a few
+    # times on OSError before giving up, re-issuing spi.init() each attempt.
+    # Real-hardware finding: a single dropped/malformed R1 response (the
+    # shared-bus timing-margin issue already tracked elsewhere in this
+    # file/msx_menu.py's lcd_suspend()) used to raise OSError(5) straight
+    # out of the *first* failed command, which uos.mount()'s VFS layer then
+    # treated as fatal for the whole card — every subsequent SD access for
+    # the rest of the session failed the same way (observed as the runtime
+    # menu becoming permanently inaccessible after one such hiccup, even
+    # though the very next SPI transaction on its own usually succeeds
+    # fine). A handful of retries costs nothing on the common case (they
+    # never trigger) and turns a one-off marginal bus glitch back into a
+    # transient, recoverable hiccup instead of a session-ending failure.
+    _RETRY_COUNT = 3
+    _RETRY_DELAY_MS = 5
+
     def readblocks(self, block_num, buf):
+        last_exc = None
+        for attempt in range(self._RETRY_COUNT):
+            if attempt:
+                time.sleep_ms(self._RETRY_DELAY_MS)
+            try:
+                self._readblocks_once(block_num, buf)
+                return
+            except OSError as e:
+                last_exc = e
+        raise last_exc
+
+    def _readblocks_once(self, block_num, buf):
         self.spi.init(baudrate=self.baudrate, polarity=0, phase=0)
         try:
             nblocks = len(buf) // 512
             assert nblocks and not len(buf) % 512, "Buffer length is invalid"
             if nblocks == 1:
                 # CMD17: set read address for single block
-                if self.cmd(17, block_num * self.cdv, 0, release=False) != 0:
+                r = self.cmd(17, block_num * self.cdv, 0, release=False)
+                if r != 0:
                     # release the card
                     self.cs(1)
+                    # 2026-09-30 DIAGNOSTIC: print exactly which command/
+                    # response caused the EIO — see sdcard.py's readblocks()
+                    # comment; a plain "raise OSError(5)" here gives no way
+                    # to tell CMD17 vs CMD18 vs CMD12 apart from the caller.
+                    print(f"SD DIAG: CMD17 failed, block={block_num} r1={hex(r)}")
                     raise OSError(5)  # EIO
                 # receive the data and release card
                 self.readinto(buf)
             else:
                 # CMD18: set read address for multiple blocks
-                if self.cmd(18, block_num * self.cdv, 0, release=False) != 0:
+                r = self.cmd(18, block_num * self.cdv, 0, release=False)
+                if r != 0:
                     # release the card
                     self.cs(1)
+                    print(f"SD DIAG: CMD18 failed, block={block_num} r1={hex(r)}")
                     raise OSError(5)  # EIO
                 offset = 0
                 mv = memoryview(buf)
+                # CMD12 must be sent even when a block's data token never
+                # arrives (ported from MSX_emu_pico2's modsdcard_c.c,
+                # 2026-11-12): raising straight out of the loop left the
+                # card mid-CMD18 (still in its sending-data state), and
+                # every later command — retries included — then failed
+                # with EIO until a power cycle. Stop the transfer first,
+                # then re-raise so readblocks()'s retry starts clean.
+                read_err = None
                 while nblocks:
                     # receive the data and release card
-                    self.readinto(mv[offset : offset + 512])
+                    try:
+                        self.readinto(mv[offset : offset + 512])
+                    except OSError as e:
+                        read_err = e
+                        print(f"SD DIAG: data token timeout, block={block_num + offset // 512}")
+                        self.cs(0)
+                        break
                     offset += 512
                     nblocks -= 1
-                if self.cmd(12, 0, 0xFF, skip1=True) != 0:
+                r = self.cmd(12, 0, 0xFF, release=False, skip1=True)
+                if r != 0:
+                    self.cs(1)
+                    print(f"SD DIAG: CMD12 failed, block={block_num} r1={hex(r)}")
                     raise OSError(5)  # EIO
+                # 2026-09-30 real-hardware finding: unlike write()/
+                # write_token() above (which already wait for the card's
+                # busy signal to clear after CMD24/25), this CMD12 stop-
+                # transmission path used to release CS immediately after
+                # getting the R1 response, with no wait for the card to
+                # finish its internal post-stop cleanup. Reproduced as a
+                # 100%-repeatable OSError([Errno 5] EIO) on the very next
+                # SD command (a different file's CMD17/18) — the retry
+                # loop in readblocks() never helped, because this isn't a
+                # transient bus glitch, it's the card still being busy.
+                # Bounded (MSX_emu_pico2 2026-11-12): a card that never
+                # leaves busy must not hang the emulator forever.
+                for _ in range(_BUSY_TIMEOUT):
+                    if self.spi.read(1, 0xFF)[0] != 0x00:
+                        break
+                self.cs(1)
+                self.spi.write(b"\xff")
+                if read_err is not None:
+                    raise read_err
         finally:
             self.spi.init(baudrate=self.restore_baudrate, polarity=0, phase=0)
 
     def writeblocks(self, block_num, buf):
+        last_exc = None
+        for attempt in range(self._RETRY_COUNT):
+            if attempt:
+                time.sleep_ms(self._RETRY_DELAY_MS)
+            try:
+                self._writeblocks_once(block_num, buf)
+                return
+            except OSError as e:
+                last_exc = e
+        raise last_exc
+
+    def _writeblocks_once(self, block_num, buf):
         self.spi.init(baudrate=self.baudrate, polarity=0, phase=0)
         try:
             nblocks = len(buf) // 512
@@ -273,7 +396,7 @@ class SDCard:
                 # CMD24: set write address for single block
                 if self.cmd(24, block_num * self.cdv, 0) != 0:
                     raise OSError(5)  # EIO
-    
+
                 # send the data
                 self.write(_TOKEN_DATA, buf)
             else:

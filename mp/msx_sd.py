@@ -26,6 +26,7 @@ unless the SD card's own machine.SPI object is released first — see
 load_cart_paged_cached()'s docstring and doc/cardputer_gotchas.md item
 7.6.
 """
+import time
 import uos
 from machine import Pin, SPI
 import sdcard
@@ -48,6 +49,30 @@ _READ_CHUNK = 4096
 _CART_INRAM_MAX = 0x8000  # 32KB — larger carts use load_cart_paged() instead.
 
 _sd_spi = None  # kept so _release_sd()/mount_sd() can .deinit()/reconstruct it
+_sd_dev = None  # the mounted sdcard.SDCard, for set_data_baud()
+
+# SPI clock for block reads/writes *after* the init handshake (sdcard.py's
+# own default: 1.32MHz). None = keep that default. Set from config.txt's
+# sd_baud= via set_data_baud(). Applied by assigning SDCard.baudrate after
+# construction — never passed to SPI()/SDCard() themselves, which is what
+# broke the CMD8 handshake on this board (doc/cardputer_gotchas.md 4.9):
+# the handshake always runs at sdcard.py's own 400kHz either way, and
+# SDCard re-applies self.baudrate at the start of every readblocks()/
+# writeblocks(). MSX_emu_pico2 measured throughput rising up to ~12MHz
+# and plateauing there (2026-10-13); find this board's safe value with
+# mp/test/sweep_sd_baud.py before raising it.
+_data_baud = None
+
+
+def set_data_baud(hz):
+    """Use `hz` as the SD block-transfer SPI clock from now on (also kept
+    across _release_sd()/mount_sd() remounts). None restores sdcard.py's
+    default."""
+    global _data_baud
+    _data_baud = hz
+    if _sd_dev is not None:
+        _sd_dev.baudrate = hz if hz else 1320000
+        print(f"SD data baud: {_sd_dev.baudrate} Hz")
 
 
 def mount_sd():
@@ -61,13 +86,16 @@ def mount_sd():
     # see doc/cardputer_gotchas.md. Also used to *re*-mount after
     # _release_sd() (see load_cart_paged_cached()) — safe to call again,
     # machine.SPI() happily reconstructs a bus that was cleanly .deinit()'d.
-    global _sd_spi
+    global _sd_spi, _sd_dev
     try:
         _sd_spi = SPI(SD_SPI_ID, sck=Pin(SD_SCK_PIN), mosi=Pin(SD_MOSI_PIN),
                       miso=Pin(SD_MISO_PIN))
         sd_cs = Pin(SD_CS_PIN, Pin.OUT, value=1)
         sd = sdcard.SDCard(_sd_spi, sd_cs)
+        if _data_baud:
+            sd.baudrate = _data_baud  # see set_data_baud()
         uos.mount(sd, '/sd')
+        _sd_dev = sd
         print("SD mounted at /sd")
         return True
     except Exception as e:
@@ -79,7 +107,8 @@ def _release_sd():
     """Temporarily unmount /sd and .deinit() its machine.SPI object —
     see load_cart_paged_cached()'s docstring. Call mount_sd() again to
     restore access afterward."""
-    global _sd_spi
+    global _sd_spi, _sd_dev
+    _sd_dev = None
     try:
         uos.umount('/sd')
     except OSError:
@@ -288,13 +317,81 @@ def load_cart_paged_cached(msx_module, slot, sd_path):
     return ok
 
 
+def _detect_mapper_prefix(msx_module, f, size):
+    """Mapper from the ROM's first 8KB — same rule as load_cart_paged()
+    (bank-select init code sits in the fixed first page); PLAIN falls
+    back to KONAMI there too."""
+    prefix_len = min(size, 8192)
+    buf = bytearray(prefix_len)
+    n = readinto_chunked(f, buf, prefix_len)
+    mapper = msx_module.detect_mapper(memoryview(buf)[:n])
+    if mapper == msx_module.MAPPER_PLAIN:
+        mapper = msx_module.MAPPER_KONAMI
+    return mapper
+
+
+def load_cart_flash(msx_module, slot, path):
+    """Mega ROM load from the "msxcart" flash partition (2026-12-22, see
+    src/msx/cart_flash.c): the whole ROM is memory-mapped, so a bank
+    switch costs nothing (the page cache refilled from a file on every
+    miss — Mega ROMs ran at 31-33 FPS) and no C-heap page cache is
+    needed. The first load of a ROM copies it from `path` into the
+    partition (a few seconds for 512KB); later loads of the same file
+    (same path, size and mtime) skip the copy. Only one ROM is kept.
+
+    Returns False — caller falls back to the page cache — if this
+    firmware/partition table has no msxcart partition, the ROM is too
+    big for it, or a flash write fails."""
+    cap = msx_module.cart_flash_capacity()
+    st = uos.stat(path)
+    size = st[6]
+    if cap == 0 or size > cap:
+        return False
+    key = "%s|%d|%d" % (path, size, st[8])
+    with open(path, 'rb') as f:
+        mapper = _detect_mapper_prefix(msx_module, f, size)
+        if msx_module.load_cart_flash(slot, key, size, mapper):
+            print("Cart in flash (cached):", path)
+            return True
+        print("Copying %s (%d bytes) to flash..." % (path, size))
+        t0 = time.ticks_ms()
+        if not msx_module.cart_flash_begin(size):
+            return False
+        f.seek(0)
+        buf = bytearray(_READ_CHUNK)
+        mv = memoryview(buf)
+        off = 0
+        while off < size:
+            want = min(_READ_CHUNK, size - off)
+            n = readinto_chunked(f, buf, want)
+            if n != want:
+                print("SD read short at", off)
+                return False
+            if n < _READ_CHUNK:
+                for i in range(n, _READ_CHUNK):
+                    buf[i] = 0xFF
+            if not msx_module.cart_flash_write(off, mv):
+                print("Flash write failed at", off)
+                return False
+            off += n
+        if not msx_module.cart_flash_commit(key, size):
+            return False
+        print("Copied in %d ms" % time.ticks_diff(time.ticks_ms(), t0))
+    return msx_module.load_cart_flash(slot, key, size, mapper)
+
+
 def load_cart_smart(msx_module, slot, path):
     """Load a cartridge into `slot`, automatically choosing the in-RAM
     (<=32KB) or paged (Mega ROM) path based on file size. Prefer this
     over calling load_cart_simple()/load_cart_paged() directly unless you
     specifically need one or the other.
 
-    Mega ROMs already on SD are routed through load_cart_paged_cached()
+    Mega ROMs go to the "msxcart" flash partition first
+    (load_cart_flash(), 2026-12-22); only if that isn't possible (no
+    partition in the flashed table, ROM too big, write error) do they
+    fall back to the page cache below.
+
+    Fallback: Mega ROMs on SD are routed through load_cart_paged_cached()
     (internal-flash staging copy + a temporary SD release around the
     C-side cache malloc) — see that function's docstring for why this
     board needs it. A path already outside /sd (e.g. a ROM placed
@@ -303,6 +400,12 @@ def load_cart_smart(msx_module, slot, path):
     size = uos.stat(path)[6]
     if size <= _CART_INRAM_MAX:
         return load_cart_simple(msx_module, slot, path)
+    try:
+        if load_cart_flash(msx_module, slot, path):
+            return True
+    except OSError as e:
+        print("Flash cart load failed:", e)
+    print("Falling back to the page cache")
     if path.startswith('/sd/'):
         return load_cart_paged_cached(msx_module, slot, path)
     return load_cart_paged(msx_module, slot, path)

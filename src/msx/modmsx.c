@@ -26,6 +26,7 @@
 #include "py/stream.h"
 
 #include "msx_core.h"
+#include "cart_flash.h"
 
 /* -----------------------------------------------------------------------
  * Single global MSX state (one MSX per Pico)
@@ -265,6 +266,72 @@ static mp_obj_t msx_py_load_cart_paged(size_t n_args, const mp_obj_t *args) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(msx_py_load_cart_paged_obj, 4, 4,
                                             msx_py_load_cart_paged);
+
+/* -----------------------------------------------------------------------
+ * Mega ROM in the "msxcart" flash partition (cart_flash.c, 2026-12-22)
+ *
+ * msx.cart_flash_capacity() -> int     largest ROM that fits (0 = none)
+ * msx.load_cart_flash(slot, key, size, mapper) -> bool
+ *     If the partition already holds the ROM recorded under (key, size),
+ *     map it and load it into `slot` (no RAM, no page fetches). False if
+ *     not there — copy it with the three calls below, then retry.
+ * msx.cart_flash_begin(size) -> bool   eject any cart still pointing into
+ *     the old copy, then invalidate it
+ * msx.cart_flash_write(offset, buf) -> bool   4KB multiples, in order
+ * msx.cart_flash_commit(key, size) -> bool    record the header
+ * ----------------------------------------------------------------------- */
+static mp_obj_t msx_py_cart_flash_capacity(void) {
+    return mp_obj_new_int_from_uint(cart_flash_capacity());
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(msx_py_cart_flash_capacity_obj, msx_py_cart_flash_capacity);
+
+static void close_cart_file(uint8_t slot) {
+    mp_obj_t *fp = cart_file_slot(slot);
+    if (*fp != MP_OBJ_NULL && *fp != mp_const_none) {
+        mp_stream_close(*fp);
+    }
+    *fp = mp_const_none;
+}
+
+static mp_obj_t msx_py_load_cart_flash(size_t n_args, const mp_obj_t *args) {
+    (void)n_args;
+    uint8_t  slot = (uint8_t)mp_obj_get_int(args[0]);
+    size_t   key_len;
+    const char *key = mp_obj_str_get_data(args[1], &key_len);
+    uint32_t size   = (uint32_t)mp_obj_get_int(args[2]);
+    uint8_t  mapper = (uint8_t)mp_obj_get_int(args[3]);
+    if (slot > 1) return mp_const_false;
+    const uint8_t *rom = cart_flash_lookup(key, key_len, size);
+    if (!rom) return mp_const_false;
+    close_cart_file(slot);   /* a previous paged cart's file, if any */
+    return mp_obj_new_bool(msx_load_cart_mapped(&msx_state, slot, rom, size, mapper));
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(msx_py_load_cart_flash_obj, 4, 4,
+                                            msx_py_load_cart_flash);
+
+static mp_obj_t msx_py_cart_flash_begin(mp_obj_t size_obj) {
+    for (uint8_t slot = 0; slot < 2; slot++) {
+        if (msx_state.cart_in_flash[slot]) msx_eject_cart(&msx_state, slot);
+    }
+    return mp_obj_new_bool(cart_flash_begin((uint32_t)mp_obj_get_int(size_obj)));
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(msx_py_cart_flash_begin_obj, msx_py_cart_flash_begin);
+
+static mp_obj_t msx_py_cart_flash_write(mp_obj_t offset_obj, mp_obj_t buf_obj) {
+    mp_buffer_info_t buf;
+    mp_get_buffer_raise(buf_obj, &buf, MP_BUFFER_READ);
+    return mp_obj_new_bool(cart_flash_write((uint32_t)mp_obj_get_int(offset_obj),
+                                            (const uint8_t *)buf.buf, buf.len));
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(msx_py_cart_flash_write_obj, msx_py_cart_flash_write);
+
+static mp_obj_t msx_py_cart_flash_commit(mp_obj_t key_obj, mp_obj_t size_obj) {
+    size_t key_len;
+    const char *key = mp_obj_str_get_data(key_obj, &key_len);
+    return mp_obj_new_bool(cart_flash_commit(key, key_len,
+                                             (uint32_t)mp_obj_get_int(size_obj)));
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(msx_py_cart_flash_commit_obj, msx_py_cart_flash_commit);
 
 /* -----------------------------------------------------------------------
  * msx.detect_mapper(data: bytes | bytearray) -> int
@@ -847,6 +914,7 @@ static MP_DEFINE_CONST_FUN_OBJ_0(msx_py_debug_get_slot_obj, msx_py_debug_get_slo
 
 static mp_obj_t msx_py_debug_set_slot(mp_obj_t value_obj) {
     msx_state.slot_select = (uint8_t)mp_obj_get_int(value_obj);
+    msx_rmap_update(&msx_state);
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(msx_py_debug_set_slot_obj, msx_py_debug_set_slot);
@@ -929,6 +997,11 @@ static const mp_rom_map_elem_t msx_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_cart_finalize),          MP_ROM_PTR(&msx_py_cart_finalize_obj) },
     { MP_ROM_QSTR(MP_QSTR_load_cart_paged),        MP_ROM_PTR(&msx_py_load_cart_paged_obj) },
     { MP_ROM_QSTR(MP_QSTR_detect_mapper),          MP_ROM_PTR(&msx_py_detect_mapper_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cart_flash_capacity),    MP_ROM_PTR(&msx_py_cart_flash_capacity_obj) },
+    { MP_ROM_QSTR(MP_QSTR_load_cart_flash),        MP_ROM_PTR(&msx_py_load_cart_flash_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cart_flash_begin),       MP_ROM_PTR(&msx_py_cart_flash_begin_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cart_flash_write),       MP_ROM_PTR(&msx_py_cart_flash_write_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cart_flash_commit),      MP_ROM_PTR(&msx_py_cart_flash_commit_obj) },
     { MP_ROM_QSTR(MP_QSTR_eject_cart),             MP_ROM_PTR(&msx_py_eject_cart_obj) },
     { MP_ROM_QSTR(MP_QSTR_is_cart_paged),          MP_ROM_PTR(&msx_py_is_cart_paged_obj) },
     /* Emulation */

@@ -42,6 +42,17 @@ struct z80 {
   bool iff1 : 1, iff2 : 1;
   bool halted : 1;
   bool int_pending : 1, nmi_pending : 1;
+
+  // Direct-read map, one entry per 8KB page (ported from MSX_emu_pico2,
+  // 2026-12-22). rb() reads rmap[p][addr & 0x1FFF] without calling
+  // read_byte when rmap[p] != NULL and (addr & 0x1FFF) < rlim[p]; anything
+  // else (empty slots, a megarom window whose cache buffer isn't loaded)
+  // still goes through read_byte. The owner (msx_core.c's
+  // msx_rmap_update()) must rebuild it whenever what read_byte would
+  // return for a page can change. z80_init() clears it (= every read via
+  // read_byte, as upstream).
+  const uint8_t* rmap[8];
+  uint16_t rlim[8];
 };
 
 void z80_init(z80* const z);

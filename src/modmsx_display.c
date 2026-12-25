@@ -68,6 +68,7 @@ static mp_obj_t mod_msxdisp_setup_display(size_t n_args, const mp_obj_t *args) {
     }
 
     if (g_spi_dev != NULL) {
+        msx_display_quiesce();   /* no render may be using the old device */
         spi_bus_remove_device(g_spi_dev);
         g_spi_dev = NULL;
     }
@@ -76,7 +77,7 @@ static mp_obj_t mod_msxdisp_setup_display(size_t n_args, const mp_obj_t *args) {
         .clock_speed_hz = (int)baud,
         .mode           = 0,
         .spics_io_num   = cs_pin,
-        .queue_size     = 1,
+        .queue_size     = 2,     /* msx_display.c ping-pongs two batches */
     };
     esp_err_t err = spi_bus_add_device(SPI2_HOST, &devcfg, &g_spi_dev);
     mp_printf(&mp_plat_print, "[msxdisp] spi_bus_add_device err=%d cs=%u baud=%d dev=%p\n",
@@ -107,10 +108,36 @@ static mp_obj_t mod_msxdisp_render(mp_obj_t fb_obj, mp_obj_t pal_obj) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(mod_msxdisp_render_obj, mod_msxdisp_render);
 
+/* msxdisp.set_auto_render(every: int) -> None
+ * Draw every `every`-th emulated frame automatically on CPU core 0, from
+ * inside msx.run_frame() (see msx_display.c). 0 = off: the main loop
+ * calls render() itself as before. Turn it off while a message drawn
+ * into the framebuffer must stay on screen. 2026-12-24. */
+static mp_obj_t mod_msxdisp_set_auto_render(mp_obj_t every_obj) {
+    mp_int_t every = mp_obj_get_int(every_obj);
+    if (every < 0) every = 0;
+    if (!msx_display_set_auto((uint32_t)every)) {
+        mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("msxdisp: render task create failed"));
+    }
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(mod_msxdisp_set_auto_render_obj, mod_msxdisp_set_auto_render);
+
+/* msxdisp.get_render_stats() -> (rendered, skipped)  cumulative */
+static mp_obj_t mod_msxdisp_get_render_stats(void) {
+    uint32_t r, s;
+    msx_display_get_stats(&r, &s);
+    mp_obj_t t[2] = { mp_obj_new_int_from_uint(r), mp_obj_new_int_from_uint(s) };
+    return mp_obj_new_tuple(2, t);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(mod_msxdisp_get_render_stats_obj, mod_msxdisp_get_render_stats);
+
 static const mp_rom_map_elem_t msxdisp_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__),      MP_ROM_QSTR(MP_QSTR_msxdisp) },
     { MP_ROM_QSTR(MP_QSTR_setup_display), MP_ROM_PTR(&mod_msxdisp_setup_display_obj) },
     { MP_ROM_QSTR(MP_QSTR_render),        MP_ROM_PTR(&mod_msxdisp_render_obj) },
+    { MP_ROM_QSTR(MP_QSTR_set_auto_render),  MP_ROM_PTR(&mod_msxdisp_set_auto_render_obj) },
+    { MP_ROM_QSTR(MP_QSTR_get_render_stats), MP_ROM_PTR(&mod_msxdisp_get_render_stats_obj) },
 };
 static MP_DEFINE_CONST_DICT(msxdisp_module_globals, msxdisp_module_globals_table);
 

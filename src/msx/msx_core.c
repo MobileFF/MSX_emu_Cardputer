@@ -175,6 +175,36 @@ static void cart_page_refill(msx_state_t *msx, uint8_t slot_idx, uint8_t win,
     } else {
         msx->cart_cache_buf_page[slot_idx][buf] = -1;  /* retry next access */
     }
+    /* A miss can hand another window's buffer to this one (LRU eviction)
+     * or leave this one invalid — either way the Z80 direct-read map no
+     * longer matches; rebuild it (cheap: 8 entries, no fetches). */
+    msx_rmap_update(msx);
+}
+
+/* The 8KB ROM page logical window `win` (0-3 = 0x4000/0x6000/0x8000/
+ * 0xA000) should show for the current bank registers. ASCII16 keeps 16KB
+ * bank numbers in cart_bank[0..1] (one per 16KB window), so each 8KB
+ * window is half of one; KONAMI's window 0 is fixed at page 0. Used for
+ * the lazy refill and for state load (2026-12-22: the lazy path used
+ * cart_bank[win] directly, which loaded the wrong page for ASCII16 once
+ * a window's buffer had been evicted). */
+static uint32_t cart_win_page(const msx_state_t *msx, uint8_t slot_idx, uint8_t win) {
+    const uint8_t *bank = msx->cart_bank[slot_idx];
+    switch (msx->cart_type[slot_idx]) {
+    case MSX_MAPPER_ASCII16: return (uint32_t)bank[win >> 1] * 2u + (win & 1u);
+    case MSX_MAPPER_KONAMI:  return win == 0 ? 0u : bank[win];
+    default:                 return bank[win];
+    }
+}
+
+/* Bank number -> bank actually selected: the cartridge ignores the
+ * select bits above its ROM size, so out-of-range numbers wrap — same as
+ * the paged path's rom_page % total_pages. Matters since 2026-12-22,
+ * when Mega ROMs started running through this in-memory path from the
+ * flash partition (msx_load_cart_mapped()). */
+static inline uint32_t cart_bank_wrap(uint32_t bank, uint32_t size, uint32_t unit) {
+    uint32_t n = size / unit;
+    return n ? bank % n : bank;
 }
 
 /* Return pointer to the effective 8KB page for a cart slot address.
@@ -198,7 +228,7 @@ static const uint8_t *cart_page_ptr(msx_state_t *msx, uint8_t slot_idx,
         uint8_t win = (uint8_t)((addr - 0x4000) >> 13);  /* 0–3 */
         int8_t buf = msx->cart_cache_win_buf[slot_idx][win];
         if (buf < 0 || msx->cart_cache_buf_page[slot_idx][buf] < 0) {
-            cart_page_refill(msx, slot_idx, win, msx->cart_bank[slot_idx][win]);
+            cart_page_refill(msx, slot_idx, win, cart_win_page(msx, slot_idx, win));
             buf = msx->cart_cache_win_buf[slot_idx][win];
         }
         if (buf < 0) return NULL;  /* fetch failed */
@@ -214,6 +244,17 @@ static const uint8_t *cart_page_ptr(msx_state_t *msx, uint8_t slot_idx,
 
     switch (mtype) {
     case MSX_MAPPER_PLAIN: {
+        /* An 8KB or 16KB ROM is mirrored through the whole slot
+         * (0x0000-0xFFFF), as on a real cartridge whose ROM chip only
+         * decodes /SLTSL and the low address lines — ported from
+         * MSX_emu_pico2 (2026-11-30). Some games rely on it: Zenji's
+         * header sits at 0x4000 but its INIT is 0x06C7 and all its code
+         * runs from page 0. Without the mirror, page 0 read 0xFF and the
+         * game hung on the MSX logo. A 32KB image whose halves are
+         * identical (a 16KB ROM dumped twice) is cut to 16KB at load —
+         * see plain_mirror_fixup(). */
+        if (size == 0x2000u || size == 0x4000u)
+            return rom + (addr & (size - 1u));
         /* Linear mapping: slot starts at 0x4000 (page 1 of the slot).
          * ROM occupies 0x4000–0x4000+size-1.  Reads below or above → NULL. */
         if (addr < 0x4000) return NULL;
@@ -226,7 +267,7 @@ static const uint8_t *cart_page_ptr(msx_state_t *msx, uint8_t slot_idx,
          *                   0x8000–0x9FFF, 0xA000–0xBFFF */
         if (addr < 0x4000 || addr >= 0xC000) return NULL;
         uint8_t  win    = (addr - 0x4000) >> 13;  /* 0–3 */
-        uint32_t offset = (uint32_t)bank[win] * 0x2000u + (addr & 0x1FFF);
+        uint32_t offset = cart_bank_wrap(bank[win], size, 0x2000u) * 0x2000u + (addr & 0x1FFF);
         if (offset >= size) return NULL;
         return rom + offset;
     }
@@ -234,7 +275,7 @@ static const uint8_t *cart_page_ptr(msx_state_t *msx, uint8_t slot_idx,
         /* Two 16KB windows: 0x4000–0x7FFF (bank[0]), 0x8000–0xBFFF (bank[1]) */
         if (addr < 0x4000 || addr >= 0xC000) return NULL;
         uint8_t  win    = (addr >= 0x8000) ? 1 : 0;
-        uint32_t offset = (uint32_t)bank[win] * 0x4000u + (addr & 0x3FFF);
+        uint32_t offset = cart_bank_wrap(bank[win], size, 0x4000u) * 0x4000u + (addr & 0x3FFF);
         if (offset >= size) return NULL;
         return rom + offset;
     }
@@ -245,7 +286,7 @@ static const uint8_t *cart_page_ptr(msx_state_t *msx, uint8_t slot_idx,
         if (addr < 0x4000 || addr >= 0xC000) return NULL;
         uint8_t win     = (addr - 0x4000) >> 13;  /* 0–3 */
         uint8_t pg      = (win == 0) ? 0 : bank[win];
-        uint32_t offset = (uint32_t)pg * 0x2000u + (addr & 0x1FFF);
+        uint32_t offset = cart_bank_wrap(pg, size, 0x2000u) * 0x2000u + (addr & 0x1FFF);
         if (offset >= size) return NULL;
         return rom + offset;
     }
@@ -311,6 +352,56 @@ static void cart_mapper_write(msx_state_t *msx, uint8_t slot_idx,
 }
 
 /* -----------------------------------------------------------------------
+ * Direct-read map — see z80.h's rmap[]. Ported from MSX_emu_pico2
+ * (2026-12-22; there it took core0 from ~107% to ~90% busy). The Z80 core
+ * reads plain ROM/RAM bytes straight from these pointers instead of
+ * calling msx_mem_read() for every opcode/operand byte.
+ *
+ * Mirrors msx_mem_read() exactly: a page that msx_mem_read() would answer
+ * with 0xFF (empty slot, outside the ROM) is left NULL, and so is a
+ * megarom window whose cache buffer isn't loaded (its first read then
+ * takes msx_mem_read() -> cart_page_ptr()'s lazy refill, which rebuilds
+ * this map). The paged path deliberately doesn't call cart_page_ptr():
+ * building the map must never trigger a flash fetch. Rebuilt on every
+ * slot-select write, every cart-area write (mapper registers), every
+ * cache refill miss, cart load/eject/reset/state load, and once per frame
+ * as a safety net.
+ * ----------------------------------------------------------------------- */
+static const uint8_t *rmap_cart(msx_state_t *msx, uint8_t idx, uint8_t p) {
+    if (msx->cart_size[idx] == 0) return NULL;
+    if (msx->cart_paged[idx]) {
+        if (p < 2 || p > 5) return NULL;
+        int8_t buf = msx->cart_cache_win_buf[idx][p - 2];
+        if (buf < 0 || msx->cart_cache_buf_page[idx][buf] < 0) return NULL;
+        return msx->cart_cache[idx][buf];
+    }
+    uint16_t base = (uint16_t)(p * 0x2000u);
+    const uint8_t *b = cart_page_ptr(msx, idx, base);
+    /* Only when the whole 8KB maps contiguously (a short or odd-sized
+     * image falls back to msx_mem_read). */
+    if (b && cart_page_ptr(msx, idx, (uint16_t)(base + 0x1FFFu)) != b + 0x1FFF) b = NULL;
+    return b;
+}
+
+void msx_rmap_update(msx_state_t *msx) {
+    z80 *z = &msx->cpu;
+    for (uint8_t p = 0; p < 8; p++) {
+        uint8_t slot = (msx->slot_select >> ((p >> 1) * 2)) & 0x03;
+        const uint8_t *ptr = NULL;
+        switch (slot) {
+        case 0:
+            if (p < MSX_BIOS_SIZE / 0x2000u) ptr = msx->bios + p * 0x2000u;
+            break;
+        case 1:  ptr = rmap_cart(msx, 0, p); break;
+        case 2:  ptr = rmap_cart(msx, 1, p); break;
+        default: ptr = msx->ram + p * 0x2000u; break;
+        }
+        z->rmap[p] = ptr;
+        z->rlim[p] = ptr ? 0x2000 : 0;
+    }
+}
+
+/* -----------------------------------------------------------------------
  * Z80 memory read/write callbacks
  * ----------------------------------------------------------------------- */
 uint8_t msx_mem_read(void *userdata, uint16_t addr) {
@@ -354,10 +445,12 @@ void msx_mem_write(void *userdata, uint16_t addr, uint8_t data) {
 
     case 1:
         cart_mapper_write(msx, 0, addr, data);
+        msx_rmap_update(msx);
         break;
 
     case 2:
         cart_mapper_write(msx, 1, addr, data);
+        msx_rmap_update(msx);
         break;
 
     case 3:
@@ -445,6 +538,7 @@ void msx_port_write(z80 *cpu, uint8_t port, uint8_t data) {
     /* PPI port A: slot select (2 bits per page) */
     case 0xA8:
         msx->slot_select = data;
+        msx_rmap_update(msx);
         break;
 
     /* PPI port C: keyboard row select (bits 3:0) + misc */
@@ -485,14 +579,30 @@ static inline bool vdp_int_enabled(msx_state_t *msx) {
  * Called once per scanline during frame execution.
  * ----------------------------------------------------------------------- */
 static void audio_generate_scanline(msx_state_t *msx) {
-    /* samples_per_frame / lines_total rounded; we accumulate a fixed
-     * number per frame (audio_samples_per_frame) spread across 192 active
-     * lines. For simplicity we generate 2 samples per scanline and top up
-     * at frame end. */
-    /* Produce ~2 samples per active scanline */
-    for (int s = 0; s < 2; s++) {
+    /* Exactly MSX_AUDIO_RATE/MSX_FPS samples per emulated frame (22050/60
+     * = 367.5, ~1.91 per active line, fraction carried across lines and
+     * frames) — ported from MSX_emu_pico2's 2026-11-11 fix. This used to
+     * be a fixed 2 per line = 384/frame: PSG_calc() advances the PSG by
+     * 1/MSX_AUDIO_RATE s per call, so the PSG ran ~4.5% ahead of the Z80
+     * (each emulated 1/60 s frame produced 17.4 ms of sound) and the I2S
+     * side (22050 Hz) received more samples than one frame's worth.
+     *
+     * PSG_calc() is unipolar (0..~12240); its DC is removed with a
+     * one-pole high-pass (~3.4 Hz at 22 kHz, Q8 state) so the I2S stream
+     * is centered on 0 — no full-scale DC step (click) when output starts,
+     * pauses or is muted (cardputer_audio.py writes zeros while muted),
+     * and the whole int16 range is available as headroom. Same filter as
+     * MSX_emu_pico2. */
+    msx->audio_acc += MSX_AUDIO_RATE;
+    while (msx->audio_acc >= MSX_FPS * MSX_LINES_ACTIVE) {
+        msx->audio_acc -= MSX_FPS * MSX_LINES_ACTIVE;
         if (msx->audio_write_pos < MSX_AUDIO_BUF_SIZE) {
-            msx->audio_buf[msx->audio_write_pos++] = PSG_calc(msx->psg);
+            int32_t psg = PSG_calc(msx->psg);
+            msx->psg_dc += ((psg << 8) - msx->psg_dc) >> 10;
+            int32_t mix = psg - (msx->psg_dc >> 8);
+            if (mix > 32767) mix = 32767;
+            if (mix < -32768) mix = -32768;
+            msx->audio_buf[msx->audio_write_pos++] = (int16_t)mix;
         }
     }
 }
@@ -600,6 +710,20 @@ bool msx_mark_bios_loaded(msx_state_t *msx, uint32_t size) {
 /* -----------------------------------------------------------------------
  * msx_load_cart
  * ----------------------------------------------------------------------- */
+
+/* A 32KB PLAIN image whose two halves are identical is a 16KB ROM dumped
+ * (or distributed) twice; treat it as 16KB so cart_page_ptr() mirrors it
+ * through the whole slot, as on the real cartridge (Zenji's code runs
+ * from page 0). The allocation stays 32KB (freed via msx->cart[slot], not
+ * by size); only the visible size changes. Ported from MSX_emu_pico2
+ * (2026-11-30). */
+static void plain_mirror_fixup(msx_state_t *msx, uint8_t slot) {
+    if (msx->cart_type[slot] != MSX_MAPPER_PLAIN || msx->cart_paged[slot] ||
+        msx->cart_size[slot] != 0x8000u || !msx->cart[slot]) return;
+    if (memcmp(msx->cart[slot], msx->cart[slot] + 0x4000, 0x4000) == 0)
+        msx->cart_size[slot] = 0x4000u;
+}
+
 bool msx_load_cart(msx_state_t *msx, uint8_t slot, const uint8_t *data,
                    uint32_t size, uint8_t mapper) {
     if (!msx->initialized || slot > 1 || !data || size == 0) return false;
@@ -618,6 +742,7 @@ bool msx_load_cart(msx_state_t *msx, uint8_t slot, const uint8_t *data,
     msx->cart_type[slot] = (mapper == MSX_MAPPER_PLAIN && size > 0x8000)
                             ? detect_mapper(data, size)
                             : mapper;
+    plain_mirror_fixup(msx, slot);
 
     /* Initialize bank registers: page 0 maps to ROM page 0, etc. */
     msx->cart_bank[slot][0] = 0;
@@ -625,6 +750,7 @@ bool msx_load_cart(msx_state_t *msx, uint8_t slot, const uint8_t *data,
     msx->cart_bank[slot][2] = 2;
     msx->cart_bank[slot][3] = 3;
 
+    msx_rmap_update(msx);
     return true;
 }
 
@@ -662,12 +788,14 @@ bool msx_cart_finalize(msx_state_t *msx, uint8_t slot, uint8_t mapper) {
     msx->cart_type[slot] = (mapper == MSX_MAPPER_PLAIN && size > 0x8000)
                             ? detect_mapper(msx->cart[slot], size)
                             : mapper;
+    plain_mirror_fixup(msx, slot);
 
     msx->cart_bank[slot][0] = 0;
     msx->cart_bank[slot][1] = 1;
     msx->cart_bank[slot][2] = 2;
     msx->cart_bank[slot][3] = 3;
 
+    msx_rmap_update(msx);
     return true;
 }
 
@@ -738,6 +866,32 @@ bool msx_load_cart_paged(msx_state_t *msx, uint8_t slot, uint32_t total_size,
         cart_page_refill(msx, slot, win, win);
     }
 
+    msx_rmap_update(msx);
+    return true;
+}
+
+/* -----------------------------------------------------------------------
+ * msx_load_cart_mapped — see msx_core.h. Ported idea: MSX_emu_pico2's
+ * msx_load_cart_xip() (2026-11-10), where it took NEMESIS2 from 28-53 to
+ * a steady 59.8 FPS by ending per-bank-switch page fetches.
+ * ----------------------------------------------------------------------- */
+bool msx_load_cart_mapped(msx_state_t *msx, uint8_t slot, const uint8_t *rom,
+                          uint32_t size, uint8_t mapper) {
+    if (!msx->initialized || slot > 1 || !rom || size == 0) return false;
+    if (mapper == MSX_MAPPER_PLAIN || mapper > MSX_MAPPER_KONAMI) return false;
+
+    msx_eject_cart(msx, slot);
+
+    msx->cart[slot]          = (uint8_t *)rom;   /* read-only: never written */
+    msx->cart_in_flash[slot] = true;
+    msx->cart_size[slot]     = size;
+    msx->cart_type[slot]     = mapper;
+    msx->cart_bank[slot][0] = 0;
+    msx->cart_bank[slot][1] = 1;
+    msx->cart_bank[slot][2] = 2;
+    msx->cart_bank[slot][3] = 3;
+
+    msx_rmap_update(msx);
     return true;
 }
 
@@ -746,7 +900,8 @@ bool msx_load_cart_paged(msx_state_t *msx, uint8_t slot, uint32_t total_size,
  * ----------------------------------------------------------------------- */
 void msx_eject_cart(msx_state_t *msx, uint8_t slot) {
     if (slot > 1) return;
-    free(msx->cart[slot]);
+    if (!msx->cart_in_flash[slot]) free(msx->cart[slot]);
+    msx->cart_in_flash[slot] = false;
     msx->cart[slot]      = NULL;
     for (int i = 0; i < MSX_CART_CACHE_BUFS; i++) {
         free(msx->cart_cache[slot][i]);
@@ -760,6 +915,7 @@ void msx_eject_cart(msx_state_t *msx, uint8_t slot) {
     msx->cart_size[slot] = 0;
     msx->cart_type[slot] = MSX_MAPPER_PLAIN;
     memset(msx->cart_bank[slot], 0, sizeof(msx->cart_bank[slot]));
+    msx_rmap_update(msx);
 }
 
 /* -----------------------------------------------------------------------
@@ -790,7 +946,11 @@ void msx_reset(msx_state_t *msx) {
     msx->joy_state[0] = 0xFF;
     msx->joy_state[1] = 0xFF;
     msx->joy_select   = 0;
+
+    msx_rmap_update(msx);   /* z80_init() cleared it; slot_select is 0 again */
 }
+
+void (*msx_frame_hook)(const uint8_t *framebuf_idx, const uint16_t *palette565) = NULL;
 
 /* -----------------------------------------------------------------------
  * msx_run_frame
@@ -801,6 +961,7 @@ uint32_t msx_run_frame(msx_state_t *msx) {
     if (!msx->initialized || !msx->bios_loaded) return 0;
 
     msx->audio_write_pos = 0;  /* reset per-frame audio buffer */
+    msx_rmap_update(msx);      /* safety net — see msx_rmap_update() */
 
     for (uint32_t line = 0; line < MSX_LINES_TOTAL; line++) {
         /* Run Z80 for one scanline worth of T-states */
@@ -823,6 +984,8 @@ uint32_t msx_run_frame(msx_state_t *msx) {
             }
             /* Generate audio for this active scanline */
             audio_generate_scanline(msx);
+            if (line == MSX_LINES_ACTIVE - 1 && msx_frame_hook)
+                msx_frame_hook(msx->framebuf_idx, msx->palette565);
         }
 
         /* Assert VDP interrupt after last active line */
@@ -1083,6 +1246,15 @@ bool msx_load_state_header(msx_state_t *msx, const void *buf, size_t buf_size) {
 
     /* Mapper banks */
     memcpy(msx->cart_bank, s->cart_bank, sizeof(msx->cart_bank));
+    /* A paged (megarom) cart's cache still holds the pre-load pages:
+     * re-point every window at the restored banks (2026-12-22 — before,
+     * the windows kept showing the old pages after a state load). */
+    for (uint8_t sl = 0; sl < 2; sl++) {
+        if (!msx->cart_paged[sl]) continue;
+        for (uint8_t win = 0; win < 4; win++)
+            cart_page_refill(msx, sl, win, cart_win_page(msx, sl, win));
+    }
+    msx_rmap_update(msx);   /* z80_init() above cleared it */
 
     /* VDP — soft-reset, then restore R0-R7 via the hardware protocol:
      * send value byte first, then (0x80 | reg_num) to commit.

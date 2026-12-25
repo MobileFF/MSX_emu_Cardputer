@@ -73,4 +73,19 @@ void msx_display_setup(void *spi_dev, uint8_t dc_pin);
  * No-op if msx_display_setup() hasn't been called yet. */
 void msx_display_render(const uint8_t *fb, const uint8_t *pal565);
 
+/* Automatic render on CPU core 0 (2026-12-24 — see msx_display.c's
+ * render task comment): every `every`-th emulated frame is handed to a
+ * core-0 task the moment its last visible line is done (msx_frame_hook);
+ * a frame is skipped if the previous render hasn't finished. 0 = off
+ * (the default; msx_display_render() keeps working either way). Turning
+ * it off doesn't wait for a render in progress — msx_display_render()
+ * and msx_display_quiesce() do. false if the task couldn't be created. */
+bool msx_display_set_auto(uint32_t every);
+
+/* Turn auto render off and wait for any render in progress to finish. */
+void msx_display_quiesce(void);
+
+/* Frames drawn / skipped (previous render still busy) by auto render. */
+void msx_display_get_stats(uint32_t *rendered, uint32_t *skipped);
+
 #endif /* MSX_DISPLAY_H */

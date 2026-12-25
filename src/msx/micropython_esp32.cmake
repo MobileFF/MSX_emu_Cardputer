@@ -34,6 +34,8 @@ target_sources(msx_lib INTERFACE
     # MSX system — Z80/VDP/PSG core + MicroPython binding, ESP32-adapted
     ${CMAKE_CURRENT_LIST_DIR}/msx_core.c
     ${CMAKE_CURRENT_LIST_DIR}/modmsx.c
+    # Mega ROM in the "msxcart" flash partition (esp_partition_mmap)
+    ${CMAKE_CURRENT_LIST_DIR}/cart_flash.c
 
     # Z80 CPU core (superzazu/z80, MIT) — portable, unmodified from Pico 2
     ${CMAKE_CURRENT_LIST_DIR}/z80/z80.c

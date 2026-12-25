@@ -158,6 +158,9 @@ typedef struct {
      * above. cart_size[]/cart_type[]/cart_bank[] above are shared with
      * the full-ROM path; these are additional. */
     bool      cart_paged[2];             /* true = paged mode (cart[]/malloc unused) */
+    /* true = cart[] points into memory-mapped flash (msx_load_cart_mapped()),
+     * not a malloc()'d copy: eject must not free() it. */
+    bool      cart_in_flash[2];
     /* LRU page-buffer pool — see MSX_CART_CACHE_BUFS's comment above. */
     uint8_t  *cart_cache[2][MSX_CART_CACHE_BUFS];      /* physical buffers (one malloc() each) */
     int32_t   cart_cache_buf_page[2][MSX_CART_CACHE_BUFS]; /* ROM page resident in each buffer, -1=empty */
@@ -192,6 +195,8 @@ typedef struct {
     int16_t  audio_buf[MSX_AUDIO_BUF_SIZE];
     uint32_t audio_write_pos;           /* producer index */
     uint32_t audio_samples_per_frame;   /* pre-computed: MSX_AUDIO_RATE / MSX_FPS */
+    uint32_t audio_acc;                 /* sample-rate accumulator, see audio_generate_scanline() */
+    int32_t  psg_dc;                    /* PSG DC-blocker state, Q8 */
 
     /* Joystick (PSG I/O Port A/B, register 14/15): joy_state[0]=JOY1,
      * [1]=JOY2, active-low bitmask (bit0 Up,1 Down,2 Left,3 Right,
@@ -365,6 +370,28 @@ bool   msx_load_state_header(msx_state_t *msx, const void *buf, size_t buf_size)
  * Internal helpers (used by modmsx.c)
  * ----------------------------------------------------------------------- */
 uint8_t msx_mem_read(void *userdata, uint16_t addr);
+
+/* Rebuild the Z80 direct-read map (z80.h rmap[]) from the current slot
+ * select / cart state — call after changing slot_select or cart state
+ * from outside msx_core.c (e.g. modmsx.c's debug_set_slot). */
+void msx_rmap_update(msx_state_t *msx);
+
+/* Called from msx_run_frame() right after the last visible line (191) is
+ * in framebuf_idx — i.e. the moment the picture is complete, before the
+ * vblank lines run. NULL (default) = nothing. The Cardputer's msxdisp
+ * sets it to hand the frame to its render task on the other CPU core;
+ * rendering top-down from here stays ahead of the next frame overwriting
+ * the buffer from row 0 (see msx_display.c). 2026-12-24. */
+extern void (*msx_frame_hook)(const uint8_t *framebuf_idx, const uint16_t *palette565);
+
+/* Load a cart whose whole image is already readable in memory and stays
+ * so until eject — the Cardputer's msxcart flash partition, mapped with
+ * esp_partition_mmap() (modmsx.c / cart_flash.c). Runs through the same
+ * bank logic as an in-RAM cart (cart_paged stays false), so a bank switch
+ * is a pointer change with no fetch. mapper must be explicit (no
+ * detection here). The pointer is never free()'d. */
+bool msx_load_cart_mapped(msx_state_t *msx, uint8_t slot, const uint8_t *rom,
+                          uint32_t size, uint8_t mapper);
 void    msx_mem_write(void *userdata, uint16_t addr, uint8_t data);
 uint8_t msx_port_read(z80 *cpu, uint8_t port);
 void    msx_port_write(z80 *cpu, uint8_t port, uint8_t data);
