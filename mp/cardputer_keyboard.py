@@ -32,12 +32,12 @@ _ROW_PINS = (13, 15, 3, 4, 5, 6, 7)
 
 class CardputerKeyboard:
     def __init__(self, msx_module, save_cb=None, load_cb=None, extra_xy=None,
-                 mute_cb=None, pause_cb=None):
+                 mute_cb=None, pause_cb=None, volume_cb=None):
         self._addr_pins = [Pin(p, Pin.OUT, value=0) for p in _ADDR_PINS]
         self._row_pins = [Pin(p, Pin.IN, Pin.PULL_UP) for p in _ROW_PINS]
         self._prev_state = [[False] * 7 for _ in range(8)]
         self._tracker = MsxKeyEdgeTracker(msx_module, save_cb, load_cb, extra_xy,
-                                           mute_cb, pause_cb)
+                                           mute_cb, pause_cb, volume_cb)
 
     def reload_extra_xy(self, extra_xy):
         """Replace the tracker's extra_xy overrides after /sd/msx/

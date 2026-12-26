@@ -22,11 +22,12 @@ empty cartridge slot.
 Save/load state: hold Fn and press S to save, L to load (see
 cardputer_msx_keymap.py's _SAVE_POS/_LOAD_POS) — to /sd/msx/save.bin.
 Mute: hold OPT and press M to toggle audio on/off (see that same
-module's _OPT_POS/_MUTE_POS and toggle_mute() below). Pause: hold OPT
+module's _OPT_POS/_MUTE_POS and toggle_mute() below). Volume: hold OPT
+and press ; (up) or . (down), see change_volume() below. Pause: hold OPT
 and press P to freeze/unfreeze emulation entirely, like a real MSX's
 PAUSE key (_OPT_POS/_PAUSE_POS and toggle_pause() below) — pausing also
 shows the battery percentage (cardputer_battery.py) at the top right.
-All three show an on-screen confirmation via cardputer_menu.py's
+All of these show an on-screen confirmation via cardputer_menu.py's
 show_message_ingame() (see that module's docstring for how — the raw
 driver can't be used anymore once msxdisp owns the SPI bus).
 
@@ -57,7 +58,7 @@ import msx_sd
 import st7789_cardputer
 import msxdisp
 from cardputer_keyboard import CardputerKeyboard
-from cardputer_audio import CardputerAudio
+from cardputer_audio import CardputerAudio, DEFAULT_LEVEL, MAX_LEVEL
 from cardputer_menu import select_rom, show_message_ingame, configure_keymap, KEYCONFIG_ENTRY
 import cardputer_battery
 from cardputer_msx_keymap import parse_keymap_file
@@ -181,9 +182,7 @@ def load_state():
 
 # Mute (OPT+M — see cardputer_msx_keymap.py's _OPT_POS/_MUTE_POS): flips
 # _audio.set_muted(), which substitutes silence for real samples right
-# before the I2S write — see cardputer_audio.py's docstring for why not
-# msx.set_audio_volume() (looked right, but turned out to be dead code:
-# the ring-buffer audio path never actually applies it on this port).
+# before the I2S write, leaving the volume level untouched.
 # _audio is set once run() constructs the CardputerAudio instance.
 _muted = False
 _audio = None
@@ -195,6 +194,24 @@ def toggle_mute():
     if _audio is not None:
         _audio.set_muted(_muted)
     _flash_message("MUTED" if _muted else "UNMUTED")
+
+
+# Volume (OPT+; up / OPT+. down): 0..MAX_LEVEL, start value from
+# config.txt's volume_level= (not Pico 2's volume=, whose scale differs).
+# Changing the volume while muted also unmutes.
+_volume = DEFAULT_LEVEL
+
+
+def change_volume(step):
+    global _volume, _muted
+    if _audio is None:
+        return
+    _volume = _audio.set_level(_volume + step)
+    if _muted:
+        _muted = False
+        _audio.set_muted(False)
+    _flash_message(f"VOL {_volume}/{MAX_LEVEL}",
+                   right_text="PAUSED" if _paused else None)
 
 
 # Pause (OPT+P — see cardputer_msx_keymap.py's _OPT_POS/_PAUSE_POS), like
@@ -259,7 +276,7 @@ def run():
     # why that's safe (nothing reaches the MSX key matrix during selection).
     kb = CardputerKeyboard(msx, save_cb=save_state, load_cb=load_state,
                             extra_xy=extra_xy, mute_cb=toggle_mute,
-                            pause_cb=toggle_pause)
+                            pause_cb=toggle_pause, volume_cb=change_volume)
 
     # Warm up the battery ADC now (see cardputer_battery.py's docstring
     # for why this can't wait until the first OPT+P) rather than inside
@@ -302,8 +319,14 @@ def run():
     else:
         print("No cartridge — booting MSX BASIC")
 
-    global _audio
+    global _audio, _volume
     audio = CardputerAudio(msx)
+    if cfg.get('volume_level'):
+        try:
+            _volume = int(cfg['volume_level'])
+        except ValueError:
+            print(f"config.txt: bad volume_level: {cfg['volume_level']!r}")
+    _volume = audio.set_level(_volume)
     _audio = audio
 
     handoff_to_msxdisp()

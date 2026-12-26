@@ -23,7 +23,7 @@ state and only pushes the one row that actually changed per edge.
 Fn is a local layer-shift (never forwarded as a scancode), matching
 cardputer_keymap.py's own convention on the sibling PB-1000_emu_cardputer
 project — same physical key position (0, 2), same reasoning. OPT ((1, 3))
-gets the same treatment, used for the OPT+M mute / OPT+P pause toggles below —
+gets the same treatment, used for OPT+M mute / OPT+P pause / OPT+; . volume below —
 Cardputer's separate ALT key still sends GRAPH normally.
 """
 
@@ -79,6 +79,8 @@ _LOAD_POS = (10, 2)  # 'l'
 _OPT_POS   = (1, 3)   # 'OPT'
 _MUTE_POS  = (9, 3)   # 'm'
 _PAUSE_POS = (10, 1)  # 'p' — like a real MSX's PAUSE key
+_VOL_UP_POS   = (11, 2)  # ';' — printed up arrow
+_VOL_DOWN_POS = (11, 3)  # '.' — printed down arrow
 
 # Name -> HID scancode, for /sd/msx/keymap.txt (see parse_keymap_file()
 # below and doc/usage_guide.md's "キーマップのカスタマイズ" section). Only names
@@ -148,7 +150,8 @@ class MsxKeyEdgeTracker:
 
     save_cb/load_cb (optional, no-arg callables) fire once on the Fn+S /
     Fn+L press edge (not on release, not repeated while held). mute_cb/
-    pause_cb likewise fire once on the OPT+M / OPT+P press edge.
+    pause_cb likewise fire once on the OPT+M / OPT+P press edge, and
+    volume_cb(+1 / -1) on OPT+; / OPT+. (one step per press).
 
     extra_xy (optional dict {(x, y): scancode}, see parse_keymap_file())
     lets a position send a fixed scancode regardless of Fn state — takes
@@ -158,12 +161,13 @@ class MsxKeyEdgeTracker:
     without disturbing the normal typing layout underneath."""
 
     def __init__(self, msx_module, save_cb=None, load_cb=None, extra_xy=None,
-                 mute_cb=None, pause_cb=None):
+                 mute_cb=None, pause_cb=None, volume_cb=None):
         self._msx = msx_module
         self._save_cb = save_cb
         self._load_cb = load_cb
         self._mute_cb = mute_cb
         self._pause_cb = pause_cb
+        self._volume_cb = volume_cb
         self._extra_xy = extra_xy or {}
         self._fn_held = False
         self._opt_held = False
@@ -193,6 +197,10 @@ class MsxKeyEdgeTracker:
         if self._opt_held and pressed and (x, y) == _PAUSE_POS:
             if self._pause_cb is not None:
                 self._pause_cb()
+            return
+        if self._opt_held and pressed and (x, y) in (_VOL_UP_POS, _VOL_DOWN_POS):
+            if self._volume_cb is not None:
+                self._volume_cb(1 if (x, y) == _VOL_UP_POS else -1)
             return
 
         if pressed:

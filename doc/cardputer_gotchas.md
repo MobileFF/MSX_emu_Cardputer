@@ -159,7 +159,7 @@
    変更した — development_log.md「Mega ROM読み込み回帰の根本解決」参照)。
 
 7.7. **`modmsx.c`の`msx.set_audio_volume()`/`audio_volume`はCardputer版では
-   デッドコード(2026-08-23判明)**: 関数自体は実装されており値の設定・取得は
+   デッドコードだった(2026-08-23判明、2026-12-26解消)**: 関数自体は実装されており値の設定・取得は
    できるが、実際の音声経路(`msx_py_run_frame()`のリングバッファproducer・
    `msx_py_drain_audio_ring()`のconsumer)のどちらもこの変数を一切参照して
    いない。ミュート機能実装時に`set_audio_volume(0)`を呼んでも実機で音が
@@ -171,6 +171,9 @@
    (`mp/cardputer_audio.py`)のI2S書き込み直前で実装した(該当APIの
    実装場所を鵜呑みにせず、実際の信号経路の末端で確認・対処するのが
    確実という教訓)。
+   **2026-12-26追記**: 音量調整の追加にあわせ、`audio_volume`は
+   `msx_py_drain_audio_ring()`で適用するようにした(256=等倍)。
+   `audio_lpf_shift`は未配線のまま。
 
 7.8. **フリーズドモジュール化した後、古い`mpremote fs cp`のファイルシステム
    コピーが残っていると、新しいフリーズド版ではなく古いファイルシステム版が

@@ -80,11 +80,10 @@ static bool cart_fetch_from_pyfile(void *userdata, uint8_t slot,
  * call_hook, the same way msx_set_cart_fetch_cb() is re-called below. */
 static void call_hook_relink(void);
 
-/* Runtime volume: val = (sample * audio_volume) >> 12. audio_volume=256
- * reproduces the original "sample >> 4" behavior (max ~765/1023, 75% of
- * the PWM range) — adjustable via msx.set_audio_volume() without a
- * firmware rebuild, e.g. to tame passive-piezo-buzzer overdrive/crackle
- * at high amplitude. */
+/* Runtime volume, applied in msx_py_drain_audio_ring() just before the
+ * samples go to I2S: out = (sample * audio_volume) >> 8, saturated to
+ * int16. 256 = unity. The PSG peaks at ~12240, so gains up to ~2.6x (685)
+ * cannot clip. (Until 2026-12-26 nothing on this port read this value.) */
 static uint16_t audio_volume = 256;
 
 /* Runtime one-pole IIR low-pass on the raw PSG sample stream, applied
@@ -611,11 +610,9 @@ static MP_DEFINE_CONST_FUN_OBJ_0(msx_py_clear_keys_obj, msx_py_clear_keys);
 
 /* -----------------------------------------------------------------------
  * msx.set_audio_volume(level: int)
- * level: 0-256+ (256 = original/default amplitude, ~75% PWM duty max;
- * lower values reduce amplitude — try e.g. 128 or 96 to tame a passive
- * piezo buzzer's mechanical overdrive/crackle on loud passages). Values
- * above 256 are allowed but will clip (hard-limited to the 10-bit PWM
- * range in the ISR). Takes effect immediately, no reinit needed.
+ * level: 0 = silent, 256 = unity (default). Higher values amplify; above
+ * ~685 loud passages may saturate. Applied by drain_audio_ring(), so it
+ * takes effect on the next call.
  * ----------------------------------------------------------------------- */
 static mp_obj_t msx_py_set_audio_volume(mp_obj_t level_obj) {
     mp_int_t level = mp_obj_get_int(level_obj);
@@ -678,7 +675,8 @@ static MP_DEFINE_CONST_FUN_OBJ_0(msx_py_get_audio_ring_level_obj,
 
 /* -----------------------------------------------------------------------
  * msx.drain_audio_ring(n: int) -> bytes
- * Pops up to n samples (int16, native-endian, mono) from the audio ring
+ * Pops up to n samples (int16, native-endian, mono), scaled by
+ * set_audio_volume(), from the audio ring
  * buffer — fed every msx.run_frame() call — for the caller to write to
  * machine.I2S (see mp/cardputer_audio.py). Never blocks: returns fewer
  * than n samples' worth (possibly zero bytes) if that many aren't queued
@@ -694,8 +692,13 @@ static mp_obj_t msx_py_drain_audio_ring(mp_obj_t n_obj) {
     if (want > AUDIO_RING_SIZE) want = AUDIO_RING_SIZE;
 
     uint32_t r = audio_ring_read;
+    int32_t vol = audio_volume;
     for (uint32_t i = 0; i < want; i++) {
-        audio_drain_scratch[i] = audio_ring_buf[(r + i) & AUDIO_RING_MASK];
+        /* int64: audio_volume can be up to 0xFFFF */
+        int32_t s = (int32_t)(((int64_t)audio_ring_buf[(r + i) & AUDIO_RING_MASK] * vol) >> 8);
+        if (s > 32767) s = 32767;
+        if (s < -32768) s = -32768;
+        audio_drain_scratch[i] = (int16_t)s;
     }
     __sync_synchronize();  /* ensure reads above complete before publishing r */
     audio_ring_read = r + want;

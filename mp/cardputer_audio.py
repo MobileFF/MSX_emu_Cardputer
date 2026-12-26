@@ -20,6 +20,13 @@ from machine import I2S, Pin
 # Must match msx_core.h's MSX_AUDIO_RATE.
 AUDIO_RATE = 22050
 
+# Volume level -> msx.set_audio_volume() gain (256 = unity), 3dB per step.
+# The top level is unity, i.e. the loudness before volume control existed
+# (user decision: no need to go louder than that), and is the default.
+VOLUME_GAINS = (0, 11, 16, 23, 32, 45, 64, 91, 128, 181, 256)
+MAX_LEVEL = len(VOLUME_GAINS) - 1
+DEFAULT_LEVEL = MAX_LEVEL
+
 
 class CardputerAudio:
     def __init__(self, msx_module, rate=AUDIO_RATE, chunk=512):
@@ -29,11 +36,8 @@ class CardputerAudio:
         # Written out instead of real samples while muted, sized to the
         # largest a single drain_audio_ring(chunk) call can return
         # (int16 mono) — zeroed once, sliced per-call, no per-frame
-        # allocation. msx.set_audio_volume() looked like the obvious way
-        # to mute but turned out to be dead code on this port (the
-        # ring-buffer producer/consumer never actually applies it — see
-        # doc/cardputer_gotchas.md); muting here, right before the I2S
-        # write, is the one place guaranteed to affect what's heard.
+        # allocation. Kept separate from the volume level (set_level()
+        # below) so unmuting restores the previous volume.
         self._silence = bytearray(chunk * 2)
         self._i2s = I2S(0, sck=Pin(41), ws=Pin(43), sd=Pin(42),
                          mode=I2S.TX, bits=16, format=I2S.MONO,
@@ -41,6 +45,12 @@ class CardputerAudio:
 
     def set_muted(self, muted):
         self._muted = bool(muted)
+
+    def set_level(self, level):
+        """Set the volume, clamped to 0..MAX_LEVEL. Returns the level used."""
+        level = min(MAX_LEVEL, max(0, level))
+        self._msx.set_audio_volume(VOLUME_GAINS[level])
+        return level
 
     def service(self):
         """Drain whatever's ready in the ring buffer and write it out
